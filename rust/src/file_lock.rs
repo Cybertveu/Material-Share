@@ -103,7 +103,16 @@ pub fn available_disk_space(dir: &Path) -> Option<u64> {
         let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
         if rc == 0 {
-            Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+            let block_size = if stat.f_frsize > 0 {
+                stat.f_frsize as u64
+            } else {
+                stat.f_bsize as u64
+            };
+            if block_size > 0 {
+                Some((stat.f_bavail as u64).saturating_mul(block_size))
+            } else {
+                None
+            }
         } else {
             None
         }

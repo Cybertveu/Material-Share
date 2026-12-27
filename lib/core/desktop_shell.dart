@@ -21,12 +21,14 @@ enum LinuxDesktopEnvironment {
   kde,
   gnome,
   hyprland,
+  niri,
   unsupported;
 
   String get displayName => switch (this) {
         LinuxDesktopEnvironment.kde => 'KDE Plasma',
         LinuxDesktopEnvironment.gnome => 'GNOME',
         LinuxDesktopEnvironment.hyprland => 'Hyprland',
+        LinuxDesktopEnvironment.niri => 'Niri',
         LinuxDesktopEnvironment.unsupported => 'Unsupported',
       };
 }
@@ -1320,7 +1322,7 @@ if ($null -ne $profile) {
       }
     } catch (_) {}
 
-    // 2. Fallback to plain text / URL from Flutter Clipboard.
+    // 2. Fallback to plain text / URL from Flutter Clipboard (and wl-paste on Wayland).
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       final text = data?.text?.trim();
@@ -1328,6 +1330,20 @@ if ($null -ne $profile) {
         return (files: const <String>[], text: text, imagePath: null);
       }
     } catch (_) {}
+
+    if (Platform.isLinux) {
+      try {
+        if (await _commandExists('wl-paste')) {
+          final res = await Process.run('wl-paste', ['--no-newline']);
+          if (res.exitCode == 0) {
+            final text = res.stdout.toString().trim();
+            if (text.isNotEmpty) {
+              return (files: const <String>[], text: text, imagePath: null);
+            }
+          }
+        }
+      } catch (_) {}
+    }
 
     return (files: const <String>[], text: null, imagePath: null);
   }
@@ -1467,7 +1483,7 @@ if ($null -ne $profile) {
     }
   }
 
-  /// Detects the active Linux desktop environment (`KDE`, `GNOME`, `Hyprland`, or `Unsupported`).
+  /// Detects the active Linux desktop environment (`KDE`, `GNOME`, `Hyprland`, `Niri`, or `Unsupported`).
   static LinuxDesktopEnvironment detectLinuxDesktopEnvironment([
     Map<String, String>? env,
   ]) {
@@ -1489,6 +1505,9 @@ if ($null -ne $profile) {
     if (combined.contains('hyprland') ||
         map.containsKey('HYPRLAND_INSTANCE_SIGNATURE')) {
       return LinuxDesktopEnvironment.hyprland;
+    }
+    if (combined.contains('niri') || map.containsKey('NIRI_SOCKET')) {
+      return LinuxDesktopEnvironment.niri;
     }
     return LinuxDesktopEnvironment.unsupported;
   }
@@ -1549,7 +1568,8 @@ if ($null -ne $profile) {
               ['gnome-control-center'],
             ],
         },
-      LinuxDesktopEnvironment.hyprland => switch (section) {
+      LinuxDesktopEnvironment.hyprland || LinuxDesktopEnvironment.niri =>
+        switch (section) {
           'network' => const [
               ['nm-connection-editor'],
               ['iwgtk'],
@@ -1566,6 +1586,7 @@ if ($null -ne $profile) {
             ],
           'notifications' => const [
               ['swaync-client', '-t', '-sw'],
+              ['makoctl', 'restore'],
               ['systemsettings', 'kcm_notifications'],
               ['gnome-control-center', 'notifications'],
             ],
@@ -1719,6 +1740,70 @@ if ($null -ne $profile) {
     return false;
   }
 
+  static Future<bool> _pipeBytesToClipboardProcess(
+    String executable,
+    List<String> args,
+    List<int> bytes,
+  ) async {
+    try {
+      final proc = await Process.start(executable, args);
+      proc.stdin.add(bytes);
+      await proc.stdin.flush();
+      await proc.stdin.close();
+      // Do not drain stdout/stderr: wl-copy and xclip fork a background daemon to keep
+      // serving the selection after the parent exits, which would keep stdout/stderr open.
+      final code = await proc.exitCode.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => 0,
+      );
+      return code == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Copies plain UTF-8 text to the OS clipboard.
+  /// On Linux Wayland compositors (e.g. Niri, Hyprland, Sway), uses `wl-copy`
+  /// (`zwlr_data_control_v1`) so copying succeeds even when Material Share is unfocused
+  /// or minimized to tray, and persists after the window hides.
+  static Future<bool> copyTextToClipboard(String text) async {
+    var nativeOk = false;
+    if (Platform.isLinux) {
+      final bytes = utf8.encode(text);
+      final env = Platform.environment;
+      final isWayland = (env['WAYLAND_DISPLAY'] ?? '').isNotEmpty ||
+          (env['XDG_SESSION_TYPE'] ?? '').toLowerCase() == 'wayland';
+      if (isWayland && await _commandExists('wl-copy')) {
+        nativeOk = await _pipeBytesToClipboardProcess(
+          'wl-copy',
+          const ['--type', 'text/plain;charset=utf-8'],
+          bytes,
+        );
+      }
+      if (!nativeOk && await _commandExists('xclip')) {
+        nativeOk = await _pipeBytesToClipboardProcess(
+          'xclip',
+          const ['-selection', 'clipboard', '-in'],
+          bytes,
+        );
+      }
+      if (!nativeOk && await _commandExists('xsel')) {
+        nativeOk = await _pipeBytesToClipboardProcess(
+          'xsel',
+          const ['--clipboard', '--input'],
+          bytes,
+        );
+      }
+    }
+
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      return true;
+    } catch (_) {
+      return nativeOk;
+    }
+  }
+
   /// Copies an image file to the OS clipboard so it can be pasted directly into
   /// messengers or browsers with Ctrl+V / Cmd+V.
   static Future<bool> copyImageToClipboard(String imagePath) async {
@@ -1776,17 +1861,20 @@ if ($null -ne $profile) {
         _ => 'image/png',
       };
       try {
+        final bytes = await File(imagePath).readAsBytes();
         if (await _commandExists('wl-copy')) {
-          final proc = await Process.start('wl-copy', ['--type', mime]);
-          await File(imagePath).openRead().pipe(proc.stdin);
-          return await proc.exitCode == 0;
+          return await _pipeBytesToClipboardProcess(
+            'wl-copy',
+            ['--type', mime],
+            bytes,
+          );
         }
         if (await _commandExists('xclip')) {
-          final res = await Process.run(
+          return await _pipeBytesToClipboardProcess(
             'xclip',
-            ['-selection', 'clipboard', '-t', mime, '-i', imagePath],
+            ['-selection', 'clipboard', '-t', mime, '-i'],
+            bytes,
           );
-          return res.exitCode == 0;
         }
       } catch (_) {}
     }

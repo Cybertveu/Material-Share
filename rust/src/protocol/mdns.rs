@@ -16,8 +16,21 @@ use crate::{
     protocol::endpoint_info::{EndpointInfo, MDNS_SERVICE_TYPE},
 };
 
-#[cfg(target_os = "linux")]
 const AVAHI_SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp";
+
+/// Builds `avahi-publish-service` CLI arguments with `--no-fail` and `--` separator
+/// so service names/TXT records are never misinterpreted as CLI flags and publishing
+/// survives transient `avahi-daemon` reconnects.
+pub fn build_avahi_publish_args(instance_name: &str, port: u16, txt_n: &str) -> Vec<String> {
+    vec![
+        "-f".to_string(),
+        "--".to_string(),
+        instance_name.to_string(),
+        AVAHI_SERVICE_TYPE.to_string(),
+        port.to_string(),
+        format!("n={txt_n}"),
+    ]
+}
 
 #[derive(Debug, Clone)]
 pub enum MdnsDiscoveryEvent {
@@ -40,6 +53,8 @@ pub struct MdnsManager {
     use_avahi: bool,
     #[cfg(target_os = "linux")]
     avahi_publish_child: Option<Child>,
+    #[cfg(target_os = "linux")]
+    avahi_publish_err: Arc<Mutex<Option<String>>>,
     #[cfg(target_os = "linux")]
     avahi_last_spec: Option<(String, String, u16)>,
     #[cfg(target_os = "linux")]
@@ -89,6 +104,8 @@ impl MdnsManager {
             #[cfg(target_os = "linux")]
             avahi_publish_child: None,
             #[cfg(target_os = "linux")]
+            avahi_publish_err: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
             avahi_last_spec: None,
             #[cfg(target_os = "linux")]
             avahi_browse_child: Arc::new(Mutex::new(None)),
@@ -115,6 +132,48 @@ impl MdnsManager {
         }
     }
 
+    pub fn advertising_status(&mut self) -> (bool, Option<String>) {
+        #[cfg(target_os = "linux")]
+        if self.use_avahi {
+            let alive = self
+                .avahi_publish_child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            let err = self
+                .avahi_publish_err
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if alive {
+                // Surface name-collision warnings (e.g. `#2` suffix) even while alive
+                if err
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("collision"))
+                {
+                    return (true, err);
+                }
+                return (true, None);
+            }
+            return (false, err);
+        }
+        (self.advertised_fullname.is_some(), None)
+    }
+
+    pub fn is_avahi_backend(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.use_avahi
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    pub fn is_advertising_active(&mut self) -> bool {
+        self.advertising_status().0
+    }
+
     pub fn start_advertising(&mut self, endpoint_info: &EndpointInfo, port: u16) -> Result<(), String> {
         let instance_name = endpoint_info.encode_instance_name();
         let txt_n = endpoint_info.encode_txt_n();
@@ -124,24 +183,57 @@ impl MdnsManager {
             let spec = (instance_name.clone(), txt_n.clone(), port);
             if self.avahi_last_spec.as_ref() == Some(&spec) {
                 if let Some(child) = self.avahi_publish_child.as_mut() {
-                    if matches!(child.try_wait(), Ok(None)) {
-                        return Ok(());
+                    match child.try_wait() {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(status)) => {
+                            warn!("avahi-publish-service exited unexpectedly ({status}); restarting");
+                        }
+                        Err(e) => {
+                            warn!("avahi-publish-service status check failed ({e}); restarting");
+                        }
                     }
                 }
             }
+            let was_running = self.avahi_publish_child.is_some();
             self.stop_advertising();
-            let child = Command::new("avahi-publish-service")
-                .args([
-                    &instance_name,
-                    AVAHI_SERVICE_TYPE,
-                    &port.to_string(),
-                    &format!("n={txt_n}"),
-                ])
+            if was_running {
+                // Allow avahi-daemon to release the prior client entry group cleanly
+                // before re-publishing the same instance name (avoids local name collisions).
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            if let Ok(mut guard) = self.avahi_publish_err.lock() {
+                *guard = None;
+            }
+            let args = build_avahi_publish_args(&instance_name, port, &txt_n);
+            let mut child = Command::new("avahi-publish-service")
+                .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("failed to start avahi-publish-service: {e}"))?;
+            if let Some(stderr) = child.stderr.take() {
+                let err_slot = Arc::clone(&self.avahi_publish_err);
+                let _ = std::thread::Builder::new()
+                    .name("nearby-avahi-pub-stderr".into())
+                    .spawn(move || {
+                        let reader = BufReader::new(stderr);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if trimmed.starts_with("Established under name") {
+                                info!("avahi-publish-service: {trimmed}");
+                            } else {
+                                warn!("avahi-publish-service: {trimmed}");
+                                if let Ok(mut g) = err_slot.lock() {
+                                    *g = Some(trimmed.to_string());
+                                }
+                            }
+                        }
+                    });
+            }
             let fullname = format!("{instance_name}.{MDNS_SERVICE_TYPE}");
             info!("Avahi advertising started: {fullname} on port {port}");
             self.avahi_publish_child = Some(child);
@@ -632,5 +724,21 @@ mod tests {
             "-;wlp0s20f3;IPv4;{inst};_FC9F5ED42C8A._tcp;local"
         ));
         assert!(matches!(removed, Some(AvahiParsedEvent::Removed { .. })));
+    }
+
+    #[test]
+    fn avahi_publish_args_include_no_fail_and_option_terminator() {
+        let args = build_avahi_publish_args("IzNRSlH8n14AAA", 38193, "ABEiM0Q");
+        assert_eq!(
+            args,
+            vec![
+                "-f",
+                "--",
+                "IzNRSlH8n14AAA",
+                "_FC9F5ED42C8A._tcp",
+                "38193",
+                "n=ABEiM0Q",
+            ]
+        );
     }
 }

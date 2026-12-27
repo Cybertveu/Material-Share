@@ -139,41 +139,56 @@ pub fn get_all_local_ips() -> Vec<IpAddr> {
     out
 }
 
+/// Classifies a Linux desktop environment / Wayland compositor from standard XDG/session vars.
+pub fn classify_linux_desktop_environment(
+    xdg: &str,
+    session: &str,
+    has_kde_session: bool,
+    has_hyprland_sig: bool,
+    has_niri_socket: bool,
+) -> String {
+    let combined = format!("{xdg} {session}").to_ascii_lowercase();
+    if combined.contains("kde") || combined.contains("plasma") || has_kde_session {
+        return "KDE".to_string();
+    }
+    if combined.contains("gnome")
+        || combined.contains("ubuntu")
+        || combined.contains("pantheon")
+        || combined.contains("cinnamon")
+    {
+        return "GNOME".to_string();
+    }
+    if combined.contains("hyprland") || has_hyprland_sig {
+        return "Hyprland".to_string();
+    }
+    if combined.contains("niri") || has_niri_socket {
+        return "niri".to_string();
+    }
+    let raw = if !xdg.trim().is_empty() {
+        xdg.trim().to_string()
+    } else {
+        session.trim().to_string()
+    };
+    if raw.is_empty() {
+        "Unsupported".to_string()
+    } else {
+        format!("Unsupported ({raw})")
+    }
+}
+
 /// Detects the Linux desktop environment from standard XDG/session variables.
 pub fn detect_linux_desktop_environment() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let xdg = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
         let session = std::env::var("DESKTOP_SESSION").unwrap_or_default();
-        let combined = format!("{xdg} {session}").to_ascii_lowercase();
-        if combined.contains("kde")
-            || combined.contains("plasma")
-            || std::env::var_os("KDE_FULL_SESSION").is_some()
-        {
-            return Some("KDE".to_string());
-        }
-        if combined.contains("gnome")
-            || combined.contains("ubuntu")
-            || combined.contains("pantheon")
-            || combined.contains("cinnamon")
-        {
-            return Some("GNOME".to_string());
-        }
-        if combined.contains("hyprland")
-            || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        {
-            return Some("Hyprland".to_string());
-        }
-        let raw = if !xdg.trim().is_empty() {
-            xdg.trim().to_string()
-        } else {
-            session.trim().to_string()
-        };
-        if raw.is_empty() {
-            Some("Unsupported".to_string())
-        } else {
-            Some(format!("Unsupported ({raw})"))
-        }
+        Some(classify_linux_desktop_environment(
+            &xdg,
+            &session,
+            std::env::var_os("KDE_FULL_SESSION").is_some(),
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
+            std::env::var_os("NIRI_SOCKET").is_some(),
+        ))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -387,10 +402,23 @@ pub fn generate_dump_report(
     signed_in_email: Option<&str>,
     cert_count: usize,
     mdns_backend: &str,
+    mdns_advertising_active: bool,
+    mdns_advertising_error: Option<&str>,
+    tcp_dual_stack: bool,
+    last_incoming_error: Option<&str>,
 ) -> String {
     let now = Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
     let de_line = detect_linux_desktop_environment()
         .map(|de| format!("Desktop Environment: {de}\n"))
+        .unwrap_or_default();
+    let mdns_adv_status = match (mdns_advertising_active, mdns_advertising_error) {
+        (true, Some(err)) => format!("active ({err})"),
+        (true, None) => "active".to_string(),
+        (false, Some(err)) => format!("inactive ({err})"),
+        (false, None) => "inactive".to_string(),
+    };
+    let incoming_err_line = last_incoming_error
+        .map(|err| format!("  Last Incoming Error: {err}\n"))
         .unwrap_or_default();
     format!(
         "Material Share Diagnostic Dump\n\
@@ -407,13 +435,15 @@ pub fn generate_dump_report(
          Radio Status:\n\
            Wi-Fi/LAN Enabled: {}\n\
            Local IPs: {:?}\n\
-           TCP Listening Port: {}\n\
+           TCP Listening Port: {} ({})\n\
            mDNS Backend: {mdns_backend}\n\
+           mDNS Advertising: {mdns_adv_status}\n\
            Bluetooth Present: {}\n\
            Bluetooth Enabled: {}\n\
          Runtime:\n\
            Discovered ShareTargets: {discovered_count}\n\
-           Active Transfers: {active_transfers}\n",
+           Active Transfers: {active_transfers}\n\
+         {incoming_err_line}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         settings.device_name,
@@ -428,6 +458,11 @@ pub fn generate_dump_report(
         radio.wifi_lan_enabled,
         radio.local_ips,
         radio.listening_port,
+        if tcp_dual_stack {
+            "IPv4+IPv6"
+        } else {
+            "IPv4"
+        },
         radio.bluetooth_present,
         radio.bluetooth_enabled,
     )
@@ -456,12 +491,46 @@ mod tests {
             Some("user@example.com"),
             2,
             "mdns-sd",
+            true,
+            None,
+            true,
+            Some("19:18:55 UTC: test incoming error"),
         );
         assert!(dump.contains(APP_VERSION));
         assert!(dump.contains("Account: Signed in"));
         assert!(!dump.contains("user@example.com"));
-        assert!(dump.contains("TCP Listening Port: 12345"));
+        assert!(dump.contains("TCP Listening Port: 12345 (IPv4+IPv6)"));
         assert!(dump.contains("mDNS Backend: mdns-sd"));
+        assert!(dump.contains("mDNS Advertising: active"));
+        assert!(dump.contains("Last Incoming Error: 19:18:55 UTC: test incoming error"));
+    }
+
+    #[test]
+    fn classify_linux_de_recognizes_niri_kde_gnome_and_hyprland() {
+        assert_eq!(
+            classify_linux_desktop_environment("niri", "", false, false, false),
+            "niri"
+        );
+        assert_eq!(
+            classify_linux_desktop_environment("", "", false, false, true),
+            "niri"
+        );
+        assert_eq!(
+            classify_linux_desktop_environment("KDE", "", false, false, false),
+            "KDE"
+        );
+        assert_eq!(
+            classify_linux_desktop_environment("ubuntu:GNOME", "", false, false, false),
+            "GNOME"
+        );
+        assert_eq!(
+            classify_linux_desktop_environment("Hyprland", "", false, false, false),
+            "Hyprland"
+        );
+        assert_eq!(
+            classify_linux_desktop_environment("sway", "", false, false, false),
+            "Unsupported (sway)"
+        );
     }
 
     #[test]

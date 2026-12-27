@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart';
 import 'package:kequi/kequi.dart';
 import 'package:path/path.dart' as p;
 
@@ -472,8 +471,9 @@ class _HistoryTile extends StatelessWidget {
             IconButton(
               tooltip: tr.copyTextTooltip,
               icon: const Icon(Icons.copy_rounded, size: 18),
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: firstText.textBody!));
+              onPressed: () async {
+                await DesktopShell.copyTextToClipboard(firstText.textBody!);
+                if (!context.mounted) return;
                 LiquidToast.show(
                   LiquidToast(
                     icon: Icons.check_rounded,
@@ -486,8 +486,9 @@ class _HistoryTile extends StatelessWidget {
             IconButton(
               tooltip: tr.copyWifiPasswordTooltip,
               icon: const Icon(Icons.wifi_password_rounded, size: 18),
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: firstWifi!.password!));
+              onPressed: () async {
+                await DesktopShell.copyTextToClipboard(firstWifi!.password!);
+                if (!context.mounted) return;
                 LiquidToast.show(
                   LiquidToast(
                     icon: Icons.check_rounded,

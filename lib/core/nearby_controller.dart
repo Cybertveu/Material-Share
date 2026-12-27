@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 
 import 'app_strings.dart';
 import 'desktop_shell.dart';
@@ -264,7 +263,7 @@ class NearbyController extends ChangeNotifier {
                 if (t.isIncoming &&
                     firstText != null &&
                     _settings.autoCopyReceivedText) {
-                  unawaited(Clipboard.setData(ClipboardData(text: firstText)));
+                  unawaited(DesktopShell.copyTextToClipboard(firstText));
                 }
                 if (t.isIncoming &&
                     firstUrl != null &&
@@ -274,11 +273,16 @@ class NearbyController extends ChangeNotifier {
                 if (_settings.playSounds) {
                   unawaited(DesktopShell.playSound(incoming: false));
                 }
+                final notifBody = firstText != null
+                    ? (firstText.length > 120
+                        ? '${firstText.substring(0, 120)}…'
+                        : firstText)
+                    : (m.attachments.isNotEmpty
+                        ? m.attachments.first.displayName
+                        : _tr.formatBytes(m.totalBytes));
                 DesktopShell.notify(
                   title: _lastInfo!,
-                  body: m.attachments.isNotEmpty
-                      ? m.attachments.first.displayName
-                      : _tr.formatBytes(m.totalBytes),
+                  body: notifBody,
                   actionLabel: t.isIncoming &&
                           destDir != null &&
                           destDir.isNotEmpty

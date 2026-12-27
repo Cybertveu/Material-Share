@@ -764,9 +764,7 @@ class _SharePageState extends State<SharePage> {
         .firstOrNull;
     final firstText = item.attachments
         .where((a) =>
-            a.kind == 'text' &&
-            a.textType != TextType.url &&
-            (a.textBody?.isNotEmpty ?? false))
+            a.kind == 'text' && (a.textBody?.isNotEmpty ?? false))
         .map((a) => a.textBody!)
         .firstOrNull;
     final firstWifiPass = item.attachments
@@ -910,11 +908,25 @@ class _SharePageState extends State<SharePage> {
                             ),
                             const SizedBox(width: 12),
                             Expanded(
-                              child: Text(
-                                att.displayName,
-                                style: theme.textTheme.bodyMedium,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (att.kind == 'text' &&
+                                      (att.textBody?.isNotEmpty ?? false))
+                                    SelectableText(
+                                      att.textBody!,
+                                      style: theme.textTheme.bodyMedium,
+                                      maxLines: 4,
+                                    )
+                                  else
+                                    Text(
+                                      att.displayName,
+                                      style: theme.textTheme.bodyMedium,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                ],
                               ),
                             ),
                             if (att.size > 0) ...[
@@ -1000,9 +1012,10 @@ class _SharePageState extends State<SharePage> {
                     ),
                   if (item.isIncoming && firstText != null)
                     FilledButton.tonalIcon(
-                      onPressed: () {
+                      onPressed: () async {
                         final tr = AppStrings.of(context);
-                        Clipboard.setData(ClipboardData(text: firstText));
+                        await DesktopShell.copyTextToClipboard(firstText);
+                        if (!context.mounted) return;
                         LiquidToast.show(
                           LiquidToast(
                             icon: Icons.copy_rounded,
@@ -1015,9 +1028,10 @@ class _SharePageState extends State<SharePage> {
                     ),
                   if (item.isIncoming && firstWifiPass != null)
                     FilledButton.tonalIcon(
-                      onPressed: () {
+                      onPressed: () async {
                         final tr = AppStrings.of(context);
-                        Clipboard.setData(ClipboardData(text: firstWifiPass));
+                        await DesktopShell.copyTextToClipboard(firstWifiPass);
+                        if (!context.mounted) return;
                         LiquidToast.show(
                           LiquidToast(
                             icon: Icons.wifi_password_rounded,

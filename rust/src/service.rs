@@ -48,6 +48,85 @@ use crate::{
     storage::{AppStorage, CertificateStoreData},
 };
 
+/// Binds the incoming Quick Share TCP listener. On Unix (Linux/macOS), prefers a dual-stack
+/// `[::]:0` socket (`IPV6_V6ONLY = 0`) so peers connecting over either IPv4 or IPv6 (e.g.
+/// Avahi/Bonjour AAAA records) are accepted on the same port, falling back to `0.0.0.0:0`.
+async fn bind_incoming_tcp_listener() -> Result<(TcpListener, bool), String> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+
+        fn try_bind_dual_stack() -> Option<std::net::TcpListener> {
+            unsafe {
+                let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0);
+                if fd < 0 {
+                    return None;
+                }
+                let one: libc::c_int = 1;
+                let zero: libc::c_int = 0;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                if libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&zero as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) < 0
+                {
+                    libc::close(fd);
+                    return None;
+                }
+                let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+                #[cfg(target_os = "macos")]
+                {
+                    addr.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                }
+                addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                addr.sin6_port = 0;
+                addr.sin6_addr = libc::in6_addr { s6_addr: [0u8; 16] };
+
+                if libc::bind(
+                    fd,
+                    (&addr as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                ) < 0
+                {
+                    libc::close(fd);
+                    return None;
+                }
+                if libc::listen(fd, 128) < 0 {
+                    libc::close(fd);
+                    return None;
+                }
+                let listener = std::net::TcpListener::from_raw_fd(fd);
+                if listener.set_nonblocking(true).is_err() {
+                    return None;
+                }
+                Some(listener)
+            }
+        }
+
+        if let Some(std_listener) = try_bind_dual_stack() {
+            if let Ok(tokio_listener) = TcpListener::from_std(std_listener) {
+                return Ok((tokio_listener, true));
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("failed to bind Quick Share TCP listener: {e}"))?;
+    Ok((listener, false))
+}
+
+type AdvertisingKey = (Visibility, String, Option<String>, u64);
+
 struct ActiveSessionControl {
     decision_tx: Option<oneshot::Sender<LocalDecision>>,
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -57,19 +136,24 @@ struct CoreState {
     settings: AppSettings,
     tokens: Option<StoredOAuthTokens>,
     certs: CertificateStoreData,
+    cert_epoch: u64,
     history: Vec<TransferHistoryItem>,
     discovered_targets: HashMap<i64, ShareTarget>,
     discovered_endpoints: HashMap<i64, EndpointInfo>,
     target_public_certs: HashMap<i64, PublicCertificate>,
     fullname_to_target_id: HashMap<String, i64>,
     active_transfers: HashMap<i64, TransferMetadata>,
+    active_transfer_targets: HashMap<i64, ShareTarget>,
     session_controls: HashMap<i64, ActiveSessionControl>,
     events: VecDeque<CoreEvent>,
     send_surface_registered: bool,
     receive_surface_registered: bool,
     active_qr: Option<QrCodeSession>,
     listening_port: u16,
+    tcp_dual_stack: bool,
     local_endpoint_id: String,
+    last_advertised_key: Option<AdvertisingKey>,
+    last_incoming_error: Option<String>,
     high_vis_cancel: Option<oneshot::Sender<()>>,
 }
 
@@ -121,10 +205,8 @@ impl NearbyService {
 
         let local_endpoint_id = generate_endpoint_id();
 
-        // Bind TCP listener on ephemeral port
-        let listener = runtime
-            .block_on(TcpListener::bind("0.0.0.0:0"))
-            .map_err(|e| format!("failed to bind Quick Share TCP listener: {e}"))?;
+        // Bind incoming TCP listener on ephemeral port (dual-stack IPv4+IPv6 on Unix)
+        let (listener, tcp_dual_stack) = runtime.block_on(bind_incoming_tcp_listener())?;
         let listening_port = listener
             .local_addr()
             .map_err(|e| e.to_string())?
@@ -134,19 +216,24 @@ impl NearbyService {
             settings,
             tokens,
             certs,
+            cert_epoch: 1,
             history,
             discovered_targets: HashMap::new(),
             discovered_endpoints: HashMap::new(),
             target_public_certs: HashMap::new(),
             fullname_to_target_id: HashMap::new(),
             active_transfers: HashMap::new(),
+            active_transfer_targets: HashMap::new(),
             session_controls: HashMap::new(),
             events: VecDeque::new(),
             send_surface_registered: false,
             receive_surface_registered: false,
             active_qr: None,
             listening_port,
+            tcp_dual_stack,
             local_endpoint_id: local_endpoint_id.clone(),
+            last_advertised_key: None,
+            last_incoming_error: None,
             high_vis_cancel: None,
         }));
 
@@ -165,11 +252,13 @@ impl NearbyService {
                     match ev {
                         SessionEvent::IncomingRequest { target, metadata } => {
                             st.active_transfers.insert(target.id, metadata.clone());
+                            st.active_transfer_targets.insert(target.id, target.clone());
                             st.events.push_back(CoreEvent::IncomingTarget { target, metadata });
                         }
                         SessionEvent::TransferUpdate { target, metadata } => {
                             if metadata.is_final_status {
                                 st.active_transfers.remove(&target.id);
+                                st.active_transfer_targets.remove(&target.id);
                                 st.session_controls.remove(&target.id);
                                 let item = TransferHistoryItem {
                                     id: uuid::Uuid::new_v4().to_string(),
@@ -188,6 +277,7 @@ impl NearbyService {
                                 st.events.push_back(CoreEvent::HistoryUpdated { item });
                             } else {
                                 st.active_transfers.insert(target.id, metadata.clone());
+                                st.active_transfer_targets.insert(target.id, target.clone());
                             }
                             st.events
                                 .push_back(CoreEvent::TransferUpdate { target, metadata });
@@ -257,8 +347,41 @@ impl NearbyService {
                                 {
                                     warn!("incoming session {target_id} ended with error: {e}");
                                     let mut st = state_cleanup.lock().unwrap();
-                                    st.active_transfers.remove(&target_id);
+                                    st.last_incoming_error =
+                                        Some(format!("{} UTC: {e}", Utc::now().format("%H:%M:%S")));
                                     st.session_controls.remove(&target_id);
+                                    if let Some(mut prev_meta) = st.active_transfers.remove(&target_id)
+                                    {
+                                        let target = st
+                                            .active_transfer_targets
+                                            .remove(&target_id)
+                                            .unwrap_or_else(|| ShareTarget {
+                                                id: target_id,
+                                                device_name: "Nearby Device".into(),
+                                                full_name: None,
+                                                image_url: None,
+                                                device_id: None,
+                                                device_type: DeviceType::Unknown,
+                                                is_known: false,
+                                                is_incoming: true,
+                                                for_self_share: prev_meta.is_self_share,
+                                                vendor_id: 0,
+                                                receive_disabled: false,
+                                                endpoint_id: String::new(),
+                                                ip_address: None,
+                                                port: None,
+                                                medium: "WIFI_LAN".into(),
+                                            });
+                                        prev_meta.status = TransferStatus::Failed;
+                                        prev_meta.is_final_status = true;
+                                        prev_meta.error_message = Some(e.to_string());
+                                        st.events.push_back(CoreEvent::TransferUpdate {
+                                            target,
+                                            metadata: prev_meta,
+                                        });
+                                    } else {
+                                        st.active_transfer_targets.remove(&target_id);
+                                    }
                                 }
                             });
                         }
@@ -352,8 +475,42 @@ impl NearbyService {
                                 "incoming Bluetooth session {target_id} ended with error: {e}"
                             );
                             let mut st = state_cleanup.lock().unwrap();
-                            st.active_transfers.remove(&target_id);
+                            st.last_incoming_error = Some(format!(
+                                "{} UTC (BT): {e}",
+                                Utc::now().format("%H:%M:%S")
+                            ));
                             st.session_controls.remove(&target_id);
+                            if let Some(mut prev_meta) = st.active_transfers.remove(&target_id) {
+                                let target = st
+                                    .active_transfer_targets
+                                    .remove(&target_id)
+                                    .unwrap_or_else(|| ShareTarget {
+                                        id: target_id,
+                                        device_name: "Nearby Device".into(),
+                                        full_name: None,
+                                        image_url: None,
+                                        device_id: None,
+                                        device_type: DeviceType::Unknown,
+                                        is_known: false,
+                                        is_incoming: true,
+                                        for_self_share: prev_meta.is_self_share,
+                                        vendor_id: 0,
+                                        receive_disabled: false,
+                                        endpoint_id: String::new(),
+                                        ip_address: None,
+                                        port: None,
+                                        medium: "BLUETOOTH".into(),
+                                    });
+                                prev_meta.status = TransferStatus::Failed;
+                                prev_meta.is_final_status = true;
+                                prev_meta.error_message = Some(e.to_string());
+                                st.events.push_back(CoreEvent::TransferUpdate {
+                                    target,
+                                    metadata: prev_meta,
+                                });
+                            } else {
+                                st.active_transfer_targets.remove(&target_id);
+                            }
                         }
                     });
                 }
@@ -412,6 +569,7 @@ impl NearbyService {
                     &new_settings.device_name,
                     account.as_ref(),
                 );
+                st.cert_epoch = st.cert_epoch.wrapping_add(1);
                 let _ = self.storage.save_certificates(&st.certs);
             }
             self.storage.save_settings(&st.settings)?;
@@ -512,7 +670,7 @@ impl NearbyService {
                     tokio::select! {
                         _ = cancel_rx => {}
                         _ = sleep(Duration::from_secs(secs)) => {
-                            let (ep_info, port, should_adv) = {
+                            let (ep_info, port, should_adv, adv_key) = {
                                 let mut st = state_clone.lock().unwrap();
                                 st.settings.visibility = st.settings.fallback_visibility;
                                 st.settings.high_visibility_expiration_ms = None;
@@ -525,17 +683,33 @@ impl NearbyService {
                                 st.events.push_back(CoreEvent::SettingsChanged {
                                     settings: settings_snapshot,
                                 });
-                                (build_local_endpoint_info(&st), st.listening_port, st.settings.visibility.is_advertising())
+                                let should_adv = st.settings.visibility.is_advertising()
+                                    || st
+                                        .active_qr
+                                        .as_ref()
+                                        .is_some_and(|q| q.role == QrSessionRole::Receiver);
+                                (
+                                    build_local_endpoint_info(&st),
+                                    st.listening_port,
+                                    should_adv,
+                                    compute_advertising_key(&st),
+                                )
                             };
-                            let mut mdns_guard = mdns_clone.lock().unwrap();
-                            let mut ble_guard = ble_clone.lock().unwrap();
-                            if should_adv {
-                                let _ = mdns_guard.start_advertising(&ep_info, port);
-                                ble_guard.start_nearby_advertising(&ep_info);
-                            } else {
-                                mdns_guard.stop_advertising();
-                                ble_guard.stop_nearby_advertising();
-                            }
+                            let started = {
+                                let mut mdns_guard = mdns_clone.lock().unwrap();
+                                let mut ble_guard = ble_clone.lock().unwrap();
+                                if should_adv {
+                                    let _ = mdns_guard.start_advertising(&ep_info, port);
+                                    ble_guard.start_nearby_advertising(&ep_info);
+                                    true
+                                } else {
+                                    mdns_guard.stop_advertising();
+                                    ble_guard.stop_nearby_advertising();
+                                    false
+                                }
+                            };
+                            state_clone.lock().unwrap().last_advertised_key =
+                                if started { Some(adv_key) } else { None };
                         }
                     }
                 });
@@ -1056,6 +1230,7 @@ impl NearbyService {
                             &dev_name,
                             Some(&account),
                         );
+                        st.cert_epoch = st.cert_epoch.wrapping_add(1);
                         let _ = storage_clone.save_certificates(&st.certs);
                         let _ = storage_clone.save_oauth_tokens(Some(&tokens));
                         st.tokens = Some(tokens);
@@ -1139,41 +1314,100 @@ impl NearbyService {
     }
 
     pub fn dump_diagnostics(&self) -> String {
-        let st = self.state.lock().unwrap();
-        let radio = probe_radio_status(st.listening_port);
-        let mdns_backend = self.mdns.lock().unwrap().backend_name();
+        let (
+            settings,
+            listening_port,
+            discovered_count,
+            active_transfers,
+            signed_in_email,
+            cert_count,
+            tcp_dual_stack,
+            last_incoming_error,
+        ) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.settings.clone(),
+                st.listening_port,
+                st.discovered_targets.len(),
+                st.active_transfers.len(),
+                st.tokens.as_ref().map(|t| t.account.email.clone()),
+                st.certs.public_certs.len(),
+                st.tcp_dual_stack,
+                st.last_incoming_error.clone(),
+            )
+        };
+        let radio = probe_radio_status(listening_port);
+        let (mdns_backend, mdns_adv_active, mdns_adv_err) = {
+            let mut mdns = self.mdns.lock().unwrap();
+            let (active, err) = mdns.advertising_status();
+            (mdns.backend_name(), active, err)
+        };
         generate_dump_report(
-            &st.settings,
+            &settings,
             &radio,
-            st.discovered_targets.len(),
-            st.active_transfers.len(),
-            st.tokens.as_ref().map(|t| t.account.email.as_str()),
-            st.certs.public_certs.len(),
+            discovered_count,
+            active_transfers,
+            signed_in_email.as_deref(),
+            cert_count,
             mdns_backend,
+            mdns_adv_active,
+            mdns_adv_err.as_deref(),
+            tcp_dual_stack,
+            last_incoming_error.as_deref(),
         )
     }
 
     fn refresh_advertising(&self) {
-        let (ep_info, port, should_adv) = {
-            let st = self.state.lock().unwrap();
+        let (is_avahi, adv_active) = {
+            let mut mdns_guard = self.mdns.lock().unwrap();
+            (
+                mdns_guard.is_avahi_backend(),
+                mdns_guard.is_advertising_active(),
+            )
+        };
+
+        let (ep_info, port, should_adv, adv_key, skip_restart) = {
+            let mut st = self.state.lock().unwrap();
             let should_adv = st.settings.visibility.is_advertising()
                 || st
                     .active_qr
                     .as_ref()
                     .is_some_and(|q| q.role == QrSessionRole::Receiver);
-            (build_local_endpoint_info(&st), st.listening_port, should_adv)
-        };
-        let mut mdns_guard = self.mdns.lock().unwrap();
-        let mut ble_guard = self.ble.lock().unwrap();
-        if should_adv {
-            if let Err(e) = mdns_guard.start_advertising(&ep_info, port) {
-                warn!("mDNS advertising update failed: {e}");
+            let adv_key = compute_advertising_key(&st);
+            let skip_restart =
+                should_adv && adv_active && st.last_advertised_key.as_ref() == Some(&adv_key);
+            // When restarting Avahi publishing with a changed key, rotate the 4-char endpoint_id
+            // so `avahi-publish-service` never hits an RFC 6762 local/LAN name collision and
+            // appends ` #2` (which breaks Android Quick Share base64url instance decoding).
+            if should_adv && !skip_restart && is_avahi && st.last_advertised_key.is_some() {
+                st.local_endpoint_id = generate_endpoint_id();
             }
-            ble_guard.start_nearby_advertising(&ep_info);
-        } else {
-            mdns_guard.stop_advertising();
-            ble_guard.stop_nearby_advertising();
+            (
+                build_local_endpoint_info(&st),
+                st.listening_port,
+                should_adv,
+                adv_key,
+                skip_restart,
+            )
+        };
+        if skip_restart {
+            return;
         }
+        {
+            let mut mdns_guard = self.mdns.lock().unwrap();
+            let mut ble_guard = self.ble.lock().unwrap();
+            if should_adv {
+                if let Err(e) = mdns_guard.start_advertising(&ep_info, port) {
+                    warn!("mDNS advertising update failed: {e}");
+                }
+                ble_guard.start_nearby_advertising(&ep_info);
+            } else {
+                mdns_guard.stop_advertising();
+                ble_guard.stop_nearby_advertising();
+            }
+        }
+        self.state.lock().unwrap().last_advertised_key =
+            if should_adv { Some(adv_key) } else { None };
     }
 
     fn refresh_fast_initiation_watcher(&self) {
@@ -1211,6 +1445,20 @@ impl Drop for NearbyService {
             h.abort();
         }
     }
+}
+
+fn compute_advertising_key(st: &CoreState) -> AdvertisingKey {
+    let qr_url = st
+        .active_qr
+        .as_ref()
+        .filter(|q| q.role == QrSessionRole::Receiver)
+        .map(|q| q.url.clone());
+    (
+        st.settings.visibility,
+        st.settings.device_name.clone(),
+        qr_url,
+        st.cert_epoch,
+    )
 }
 
 fn build_local_endpoint_info(st: &CoreState) -> EndpointInfo {
@@ -1326,7 +1574,7 @@ async fn run_cloud_sync(
         Ok(downloaded) => {
             let total = downloaded.len();
             let self_count = downloaded.iter().filter(|c| c.for_self_share).count();
-            let (ep_info, port, should_adv) = {
+            let (ep_info, port, should_adv, adv_key, already_same_key) = {
                 let mut st = state.lock().unwrap();
                 st.certs.public_certs = downloaded;
                 let _ = storage.save_certificates(&st.certs);
@@ -1366,14 +1614,32 @@ async fn run_cloud_sync(
                         .active_qr
                         .as_ref()
                         .is_some_and(|q| q.role == QrSessionRole::Receiver);
-                (build_local_endpoint_info(&st), st.listening_port, should_adv)
+                let adv_key = compute_advertising_key(&st);
+                let already_same_key = st.last_advertised_key.as_ref() == Some(&adv_key);
+                (
+                    build_local_endpoint_info(&st),
+                    st.listening_port,
+                    should_adv,
+                    adv_key,
+                    already_same_key,
+                )
             };
 
             if should_adv {
-                let mut mdns_guard = mdns.lock().unwrap();
-                let mut ble_guard = ble.lock().unwrap();
-                let _ = mdns_guard.start_advertising(&ep_info, port);
-                ble_guard.start_nearby_advertising(&ep_info);
+                let restarted = {
+                    let mut mdns_guard = mdns.lock().unwrap();
+                    let mut ble_guard = ble.lock().unwrap();
+                    if !already_same_key || !mdns_guard.is_advertising_active() {
+                        let _ = mdns_guard.start_advertising(&ep_info, port);
+                        ble_guard.start_nearby_advertising(&ep_info);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restarted {
+                    state.lock().unwrap().last_advertised_key = Some(adv_key);
+                }
             }
 
             notes.push(format!(

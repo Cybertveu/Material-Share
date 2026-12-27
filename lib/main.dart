@@ -261,10 +261,12 @@ class _ControllerEffectsHostState extends State<_ControllerEffectsHost> {
           builder: (ctx) => TransferRequestDialog(
             request: req,
             onAccept: () {
+              _shownDialogTargetId = null;
               ctrl.acceptTransfer(req.target.id);
               Navigator.of(ctx).pop();
             },
             onReject: () {
+              _shownDialogTargetId = null;
               ctrl.rejectTransfer(req.target.id);
               Navigator.of(ctx).pop();
             },

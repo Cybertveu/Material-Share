@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart';
 import 'package:kequi/kequi.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -592,8 +591,9 @@ Future<void> showDiagnosticsDialog(
             child: Text(tr.osNetworkSettingsShort),
           ),
           TextButton.icon(
-            onPressed: () {
-              Clipboard.setData(ClipboardData(text: dump));
+            onPressed: () async {
+              await DesktopShell.copyTextToClipboard(dump);
+              if (!ctx.mounted) return;
               LiquidToast.show(
                 LiquidToast(
                   icon: Icons.check_rounded,
@@ -789,8 +789,9 @@ class _DirectHotspotDialogState extends State<_DirectHotspotDialog> {
                         ),
                         IconButton(
                           icon: const Icon(Icons.copy_rounded, size: 18),
-                          onPressed: () {
-                            Clipboard.setData(ClipboardData(text: _password!));
+                          onPressed: () async {
+                            await DesktopShell.copyTextToClipboard(_password!);
+                            if (!context.mounted) return;
                             LiquidToast.show(
                               LiquidToast(
                                 icon: Icons.check_rounded,

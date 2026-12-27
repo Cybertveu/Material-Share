@@ -1,9 +1,9 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart';
 import 'package:kequi/kequi.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/app_strings.dart';
+import '../../core/desktop_shell.dart';
 import '../../core/models.dart';
 import '../../core/nearby_controller.dart';
 import '../theme.dart';
@@ -317,8 +317,9 @@ class _QrShareDialogState extends State<QrShareDialog> {
                   icon: Icons.copy_rounded,
                   title: tr.copyQrLinkTitle,
                   subtitle: _qrUrl!,
-                  onTap: () {
-                    Clipboard.setData(ClipboardData(text: _qrUrl!));
+                  onTap: () async {
+                    await DesktopShell.copyTextToClipboard(_qrUrl!);
+                    if (!context.mounted) return;
                     LiquidToast.show(
                       LiquidToast(
                         icon: Icons.check_rounded,

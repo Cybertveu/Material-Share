@@ -158,6 +158,14 @@ void main() {
         LinuxDesktopEnvironment.hyprland,
       );
       expect(
+        DesktopShell.detectLinuxDesktopEnvironment({'XDG_CURRENT_DESKTOP': 'niri'}),
+        LinuxDesktopEnvironment.niri,
+      );
+      expect(
+        DesktopShell.detectLinuxDesktopEnvironment({'NIRI_SOCKET': '/run/user/1000/niri.sock'}),
+        LinuxDesktopEnvironment.niri,
+      );
+      expect(
         DesktopShell.detectLinuxDesktopEnvironment({'XDG_CURRENT_DESKTOP': 'XFCE'}),
         LinuxDesktopEnvironment.unsupported,
       );
@@ -185,6 +193,13 @@ void main() {
         'network',
       );
       expect(hyprNet.first, ['nm-connection-editor']);
+
+      final niriNet = DesktopShell.linuxSettingsCommands(
+        LinuxDesktopEnvironment.niri,
+        'network',
+      );
+      expect(niriNet.first, ['nm-connection-editor']);
+      expect(LinuxDesktopEnvironment.niri.displayName, 'Niri');
     });
 
     test('buildWifiQrPayload escapes special characters properly', () {
