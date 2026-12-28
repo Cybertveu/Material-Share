@@ -60,6 +60,7 @@ pub struct OfflineConnectionRequestFrame {
     pub keep_alive_timeout_millis: Option<i32>,
 }
 
+pub const MEDIUM_BLUETOOTH: i32 = 2;
 pub const MEDIUM_WIFI_LAN: i32 = 5;
 
 #[derive(Clone, PartialEq, Message)]
@@ -231,7 +232,8 @@ pub struct UpgradePathInfo {
 
 impl UpgradePathInfo {
     pub const MEDIUM_WIFI_HOTSPOT: i32 = 3;
-    pub const MEDIUM_WIFI_LAN: i32 = 5;
+    pub const MEDIUM_BLUETOOTH: i32 = 2;
+pub const MEDIUM_WIFI_LAN: i32 = 5;
     pub const MEDIUM_WIFI_DIRECT: i32 = 8;
     pub const MEDIUM_WEB_RTC: i32 = 9;
 }

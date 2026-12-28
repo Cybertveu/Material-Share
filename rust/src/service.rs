@@ -25,8 +25,8 @@ use crate::{
     },
     crypto::certificates::{PrivateCertificate, PublicCertificate},
     diagnostics::{
-        collect_system_health, format_bt_mac, generate_dump_report, local_bluetooth_mac,
-        parse_bt_mac, probe_radio_status,
+        collect_system_health, format_bt_mac, generate_dump_report, get_local_lan_ipv4s,
+        local_bluetooth_mac, parse_bt_mac, probe_radio_status,
     },
     models::{
         AccountInfo, AppSettings, Attachment, CoreEvent, DeviceType, FileType, RadioStatus,
@@ -155,6 +155,7 @@ struct CoreState {
     local_endpoint_id: String,
     rfcomm_bt_mac: Option<[u8; 6]>,
     last_advertised_key: Option<AdvertisingKey>,
+    last_advertised_ips: Vec<std::net::Ipv4Addr>,
     last_incoming_error: Option<String>,
     high_vis_cancel: Option<oneshot::Sender<()>>,
 }
@@ -171,6 +172,7 @@ pub struct NearbyService {
     rfcomm_task: Mutex<Option<JoinHandle<()>>>,
     browser_task: Mutex<Option<JoinHandle<()>>>,
     ble_reaper_task: Mutex<Option<JoinHandle<()>>>,
+    maintenance_task: Mutex<Option<JoinHandle<()>>>,
     event_bridge_tx: mpsc::UnboundedSender<SessionEvent>,
 }
 
@@ -238,6 +240,7 @@ impl NearbyService {
             local_endpoint_id: local_endpoint_id.clone(),
             rfcomm_bt_mac: None,
             last_advertised_key: None,
+            last_advertised_ips: get_local_lan_ipv4s(),
             last_incoming_error: None,
             high_vis_cancel: None,
         }));
@@ -546,6 +549,136 @@ impl NearbyService {
             })
         };
 
+        // Background maintenance:
+        // 1. Watches local LAN IPv4 addresses every 20s so boot-before-Wi-Fi, sleep/wake,
+        //    and Wi-Fi switches automatically refresh mDNS advertising without restart.
+        // 2. Every 6h renews expiring 72h private certificates and refreshes cloud peer certs
+        //    so "Your Devices" stays working indefinitely while running in the tray.
+        let maintenance_task = {
+            let state_m = Arc::clone(&state);
+            let storage_m = Arc::clone(&storage);
+            let mdns_m = Arc::clone(&mdns);
+            let ble_m = Arc::clone(&ble);
+            runtime.spawn(async move {
+                const NET_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+                const CERT_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+                const CERT_RENEW_LEAD_MS: i64 = 12 * 3600 * 1000;
+                let mut last_cert_check = std::time::Instant::now();
+
+                loop {
+                    sleep(NET_CHECK_INTERVAL).await;
+
+                    if let Ok(current_ips) = tokio::task::spawn_blocking(get_local_lan_ipv4s).await {
+                        let refresh_payload = {
+                            let mut st = state_m.lock().unwrap();
+                            let should_adv = st.settings.visibility.is_advertising()
+                                || st
+                                    .active_qr
+                                    .as_ref()
+                                    .is_some_and(|q| q.role == QrSessionRole::Receiver);
+                            if should_adv
+                                && !current_ips.is_empty()
+                                && current_ips != st.last_advertised_ips
+                            {
+                                st.last_advertised_ips = current_ips.clone();
+                                if st.last_advertised_key.is_some() {
+                                    st.local_endpoint_id = generate_endpoint_id();
+                                }
+                                Some((
+                                    build_local_endpoint_info(&st),
+                                    st.listening_port,
+                                    compute_advertising_key(&st),
+                                    st.rfcomm_bt_mac,
+                                ))
+                            } else {
+                                if !should_adv {
+                                    st.last_advertised_ips = current_ips;
+                                }
+                                None
+                            }
+                        };
+                        if let Some((ep_info, port, adv_key, bt_mac)) = refresh_payload {
+                            info!("Local LAN IPs changed; refreshing Quick Share advertising");
+                            {
+                                let mut mdns_guard = mdns_m.lock().unwrap();
+                                let mut ble_guard = ble_m.lock().unwrap();
+                                if let Err(e) = mdns_guard.start_advertising(&ep_info, port) {
+                                    warn!("mDNS advertising refresh after IP change failed: {e}");
+                                }
+                                ble_guard.start_nearby_advertising(&ep_info, bt_mac);
+                            }
+                            state_m.lock().unwrap().last_advertised_key = Some(adv_key);
+                        }
+                    }
+
+                    if last_cert_check.elapsed() >= CERT_SYNC_INTERVAL {
+                        last_cert_check = std::time::Instant::now();
+                        let (should_cloud_sync, re_adv) = {
+                            let mut st = state_m.lock().unwrap();
+                            let renew_cutoff = Utc::now().timestamp_millis() + CERT_RENEW_LEAD_MS;
+                            let needs_renew = st.certs.private_certs.is_empty()
+                                || st
+                                    .certs
+                                    .private_certs
+                                    .iter()
+                                    .any(|c| c.not_after_ms <= renew_cutoff || !c.has_valid_crypto_format());
+                            if needs_renew {
+                                let dev_name = st.settings.device_name.clone();
+                                let account = st.tokens.as_ref().map(|t| t.account.clone());
+                                regenerate_private_certificates(
+                                    &mut st.certs,
+                                    &dev_name,
+                                    account.as_ref(),
+                                );
+                                st.cert_epoch = st.cert_epoch.wrapping_add(1);
+                                let _ = storage_m.save_certificates(&st.certs);
+                            }
+                            let should_adv = st.settings.visibility.is_advertising()
+                                || st
+                                    .active_qr
+                                    .as_ref()
+                                    .is_some_and(|q| q.role == QrSessionRole::Receiver);
+                            let re_adv = if needs_renew && should_adv {
+                                st.local_endpoint_id = generate_endpoint_id();
+                                Some((
+                                    build_local_endpoint_info(&st),
+                                    st.listening_port,
+                                    compute_advertising_key(&st),
+                                    st.rfcomm_bt_mac,
+                                ))
+                            } else {
+                                None
+                            };
+                            (st.tokens.is_some(), re_adv)
+                        };
+                        if let Some((ep_info, port, adv_key, bt_mac)) = re_adv {
+                            info!("Renewed expiring private certificates; refreshing advertising");
+                            {
+                                let mut mdns_guard = mdns_m.lock().unwrap();
+                                let mut ble_guard = ble_m.lock().unwrap();
+                                let _ = mdns_guard.start_advertising(&ep_info, port);
+                                ble_guard.start_nearby_advertising(&ep_info, bt_mac);
+                            }
+                            state_m.lock().unwrap().last_advertised_key = Some(adv_key);
+                        }
+                        if should_cloud_sync {
+                            match run_cloud_sync(
+                                Arc::clone(&state_m),
+                                Arc::clone(&storage_m),
+                                Arc::clone(&mdns_m),
+                                Arc::clone(&ble_m),
+                            )
+                            .await
+                            {
+                                Ok(summary) => info!("Periodic cloud sync completed: {summary}"),
+                                Err(e) => warn!("Periodic cloud sync failed: {e}"),
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
         let svc = Self {
             runtime,
             storage,
@@ -558,6 +691,7 @@ impl NearbyService {
             rfcomm_task: Mutex::new(Some(rfcomm_task)),
             browser_task: Mutex::new(None),
             ble_reaper_task: Mutex::new(None),
+            maintenance_task: Mutex::new(Some(maintenance_task)),
             event_bridge_tx,
         };
 
@@ -1458,6 +1592,7 @@ impl NearbyService {
 
     fn refresh_advertising(&self) {
         let adv_active = self.mdns.lock().unwrap().is_advertising_active();
+        let current_ips = get_local_lan_ipv4s();
 
         let (ep_info, port, should_adv, adv_key, skip_restart, bt_mac) = {
             let mut st = self.state.lock().unwrap();
@@ -1467,15 +1602,21 @@ impl NearbyService {
                     .as_ref()
                     .is_some_and(|q| q.role == QrSessionRole::Receiver);
             let adv_key = compute_advertising_key(&st);
-            let skip_restart =
-                should_adv && adv_active && st.last_advertised_key.as_ref() == Some(&adv_key);
-            // Rotate the 4-char endpoint_id on every visibility/name/QR advertising change
+            let ips_changed = !current_ips.is_empty() && current_ips != st.last_advertised_ips;
+            let skip_restart = should_adv
+                && adv_active
+                && !ips_changed
+                && st.last_advertised_key.as_ref() == Some(&adv_key);
+            // Rotate the 4-char endpoint_id on every visibility/name/QR/IP advertising change
             // across all OSes (matching google/nearby StopAdvertising -> StartAdvertising):
             // - Android NsdManager & Nearby Connections cache endpoints by fullname/endpoint_id
             //   and ignore in-place TXT updates when switching YourDevices -> Everyone;
             // - Linux Avahi also avoids RFC 6762 local name collisions (` #2`).
             if should_adv && !skip_restart && st.last_advertised_key.is_some() {
                 st.local_endpoint_id = generate_endpoint_id();
+            }
+            if should_adv {
+                st.last_advertised_ips = current_ips;
             }
             (
                 build_local_endpoint_info(&st),
@@ -1533,6 +1674,9 @@ impl Drop for NearbyService {
         drop(ble);
         if let Some(mut srv) = self.rfcomm_server.lock().unwrap().take() {
             srv.stop();
+        }
+        if let Some(h) = self.maintenance_task.lock().unwrap().take() {
+            h.abort();
         }
         if let Some(h) = self.rfcomm_task.lock().unwrap().take() {
             h.abort();

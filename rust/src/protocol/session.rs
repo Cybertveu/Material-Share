@@ -32,7 +32,7 @@ use crate::{
             BandwidthUpgradeNegotiationFrame, ControlMessage, DisconnectionFrame, KeepAliveFrame,
             OfflineConnectionRequestFrame, OfflineConnectionResponseFrame, OfflineFrame,
             OfflineV1Frame, OsInfo, PayloadChunk, PayloadHeader, PayloadTransferFrame,
-            MEDIUM_WIFI_LAN,
+            MEDIUM_BLUETOOTH, MEDIUM_WIFI_LAN,
         },
         wire::{
             FileMetadata, IntroductionFrame, PairedKeyEncryptionFrame, PairedKeyResultFrame,
@@ -867,7 +867,17 @@ pub async fn handle_incoming_session_on_stream<S: AsyncRead + AsyncWrite + Unpin
     let client_conn_resp = timeout(HANDSHAKE_TIMEOUT, read_offline_frame(&mut stream))
         .await
         .map_err(|_| TransportError::Protocol("timeout waiting for CONNECTION_RESPONSE".into()))??;
-    let _ = client_conn_resp;
+    if let Some(resp) = client_conn_resp
+        .v1
+        .and_then(|v| v.connection_response)
+        .and_then(|r| r.response)
+    {
+        if resp == OfflineConnectionResponseFrame::RESPONSE_REJECT {
+            return Err(TransportError::Protocol(
+                "peer rejected connection during handshake".into(),
+            ));
+        }
+    }
 
     let server_conn_resp = OfflineFrame {
         version: Some(OfflineFrame::VERSION_V1),
@@ -1393,9 +1403,18 @@ pub async fn handle_incoming_session_on_stream<S: AsyncRead + AsyncWrite + Unpin
     let mut transferred_bytes: u64 = early_transferred_bytes;
     let mut last_emit = Instant::now();
 
+    async fn cleanup_partial_files(open_files: &mut HashMap<i64, (File, PathBuf)>) {
+        let entries: Vec<(File, PathBuf)> = open_files.drain().map(|(_, v)| v).collect();
+        for (file, path) in entries {
+            drop(file);
+            let _ = fs::remove_file(&path).await;
+        }
+    }
+
     while completed_pids.len() < expected_payloads {
         let offline = tokio::select! {
             _ = &mut cancel_rx => {
+                cleanup_partial_files(&mut open_files).await;
                 let _ = write_sharing_frame(
                     &mut stream,
                     &mut ctx,
@@ -1413,8 +1432,13 @@ pub async fn handle_incoming_session_on_stream<S: AsyncRead + AsyncWrite + Unpin
                 TRANSFER_STALL_TIMEOUT,
                 read_session_encrypted_frame(&mut stream, &mut ctx),
             ) => match frame {
-                Ok(res) => res?,
+                Ok(Ok(f)) => f,
+                Ok(Err(e)) => {
+                    cleanup_partial_files(&mut open_files).await;
+                    return Err(e);
+                }
                 Err(_) => {
+                    cleanup_partial_files(&mut open_files).await;
                     metadata.status = TransferStatus::TimedOut;
                     metadata.is_final_status = true;
                     metadata.error_message = Some("TRANSFER_STALLED".into());
@@ -1480,6 +1504,7 @@ pub async fn handle_incoming_session_on_stream<S: AsyncRead + AsyncWrite + Unpin
                 if completed_pids.len() >= expected_payloads {
                     break;
                 }
+                cleanup_partial_files(&mut open_files).await;
                 metadata.status = TransferStatus::IncompletePayloads;
                 metadata.is_final_status = true;
                 let _ = event_tx.send(SessionEvent::TransferUpdate {
@@ -1493,6 +1518,7 @@ pub async fn handle_incoming_session_on_stream<S: AsyncRead + AsyncWrite + Unpin
                 if pt.packet_type == Some(PayloadTransferFrame::PACKET_TYPE_CONTROL) {
                     if let Some(ctrl) = pt.control_message {
                         if ctrl.event == Some(ControlMessage::EVENT_PAYLOAD_CANCELED) {
+                            cleanup_partial_files(&mut open_files).await;
                             metadata.status = TransferStatus::Cancelled;
                             metadata.is_final_status = true;
                             let _ = event_tx.send(SessionEvent::TransferUpdate {
@@ -1518,6 +1544,7 @@ pub async fn handle_incoming_session_on_stream<S: AsyncRead + AsyncWrite + Unpin
                         let full = control_buffers.remove(&pid).unwrap_or_default();
                         if let Ok(sf) = SharingFrame::decode(full.as_slice()) {
                             if sf.v1.and_then(|s| s.r#type) == Some(SharingV1Frame::TYPE_CANCEL) {
+                                cleanup_partial_files(&mut open_files).await;
                                 metadata.status = TransferStatus::Cancelled;
                                 metadata.is_final_status = true;
                                 let _ = event_tx.send(SessionEvent::TransferUpdate {
@@ -1732,6 +1759,12 @@ pub async fn run_outgoing_session_on_stream<S: AsyncRead + AsyncWrite + Unpin + 
         vendor_id: 0,
     };
 
+    let supported_mediums = if config.target.medium == "BLUETOOTH" {
+        vec![MEDIUM_WIFI_LAN, MEDIUM_BLUETOOTH]
+    } else {
+        vec![MEDIUM_WIFI_LAN]
+    };
+
     let conn_req = OfflineFrame {
         version: Some(OfflineFrame::VERSION_V1),
         v1: Some(OfflineV1Frame {
@@ -1741,7 +1774,7 @@ pub async fn run_outgoing_session_on_stream<S: AsyncRead + AsyncWrite + Unpin + 
                 endpoint_name: Some(config.local_device_name.clone()),
                 handshake_data: None,
                 nonce: Some(OsRng.gen()),
-                mediums: vec![MEDIUM_WIFI_LAN],
+                mediums: supported_mediums,
                 endpoint_info: Some(adv.to_bytes()),
                 keep_alive_interval_millis: Some(5000),
                 keep_alive_timeout_millis: Some(30000),
@@ -3531,5 +3564,201 @@ mod tests {
         assert_eq!(intro.r#type, Some(SharingV1Frame::TYPE_INTRODUCTION));
 
         peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incoming_cancel_cleans_up_partial_received_file() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let save_dir = tmp_dir.path().to_path_buf();
+
+        let (server_side, mut client_side) = tokio::io::duplex(64 * 1024);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (decision_tx, decision_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let cfg = IncomingSessionConfig {
+            local_endpoint_id: "PC01".into(),
+            local_device_name: "CyberPC".into(),
+            local_visibility: Visibility::Everyone,
+            save_dir: save_dir.clone(),
+            organize_by_device: false,
+            auto_accept_self_share: false,
+            private_certs: vec![],
+            public_certs: vec![],
+            active_qr: None,
+        };
+
+        let server_task = tokio::spawn(async move {
+            handle_incoming_session_on_stream(
+                server_side,
+                Some("127.0.0.1".into()),
+                Some(5555),
+                "WIFI_LAN",
+                42,
+                cfg,
+                event_tx,
+                decision_rx,
+                cancel_rx,
+            )
+            .await
+            .unwrap()
+        });
+
+        let decider = tokio::spawn(async move {
+            while let Some(ev) = event_rx.recv().await {
+                if matches!(ev, SessionEvent::IncomingRequest { .. }) {
+                    let _ = decision_tx.send(LocalDecision::Accept);
+                    break;
+                }
+            }
+        });
+
+        // Handshake
+        let conn_req = OfflineFrame {
+            version: Some(OfflineFrame::VERSION_V1),
+            v1: Some(OfflineV1Frame {
+                r#type: Some(OfflineV1Frame::TYPE_CONNECTION_REQUEST),
+                connection_request: Some(OfflineConnectionRequestFrame {
+                    endpoint_id: Some("PHON".into()),
+                    endpoint_name: Some("Phone".into()),
+                    mediums: vec![MEDIUM_WIFI_LAN],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        write_offline_frame(&mut client_side, &conn_req).await.unwrap();
+        let (ukey_client, client_init) = Ukey2Client::start();
+        write_raw_frame(&mut client_side, &client_init).await.unwrap();
+        let srv_init = read_raw_frame(&mut client_side).await.unwrap();
+        let (client_finish, mut ctx) = ukey_client.handle_server_init(&srv_init).unwrap();
+        write_raw_frame(&mut client_side, &client_finish).await.unwrap();
+        write_offline_frame(
+            &mut client_side,
+            &OfflineFrame {
+                version: Some(OfflineFrame::VERSION_V1),
+                v1: Some(OfflineV1Frame {
+                    r#type: Some(OfflineV1Frame::TYPE_CONNECTION_RESPONSE),
+                    connection_response: Some(OfflineConnectionResponseFrame {
+                        status: Some(0),
+                        response: Some(OfflineConnectionResponseFrame::RESPONSE_ACCEPT),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = read_offline_frame(&mut client_side).await.unwrap();
+
+        let mut client = SessionStream::new(client_side, true);
+        let _ = read_sharing_frame(&mut client, &mut ctx, "PHON", "pk").await.unwrap();
+        write_sharing_frame(
+            &mut client,
+            &mut ctx,
+            SharingV1Frame {
+                r#type: Some(SharingV1Frame::TYPE_PAIRED_KEY_ENCRYPTION),
+                paired_key_encryption: Some(PairedKeyEncryptionFrame {
+                    signed_data: Some(vec![1u8; 72]),
+                    secret_id_hash: Some(vec![2u8; 6]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let _ = read_sharing_frame(&mut client, &mut ctx, "PHON", "pkr").await.unwrap();
+        write_sharing_frame(
+            &mut client,
+            &mut ctx,
+            SharingV1Frame {
+                r#type: Some(SharingV1Frame::TYPE_PAIRED_KEY_RESULT),
+                paired_key_result: Some(PairedKeyResultFrame {
+                    status: Some(PairedKeyResultFrame::STATUS_UNABLE),
+                    os_type: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let file_pid: i64 = 99001;
+        write_sharing_frame(
+            &mut client,
+            &mut ctx,
+            SharingV1Frame {
+                r#type: Some(SharingV1Frame::TYPE_INTRODUCTION),
+                introduction: Some(IntroductionFrame {
+                    file_metadata: vec![FileMetadata {
+                        name: Some("partial_video.mp4".into()),
+                        r#type: Some(2),
+                        payload_id: Some(file_pid),
+                        size: Some(1024),
+                        mime_type: Some("video/mp4".into()),
+                        id: Some(1),
+                        parent_folder: None,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let _ = read_sharing_frame(&mut client, &mut ctx, "PHON", "resp").await.unwrap();
+
+        // Send only 1 partial chunk (without FLAG_LAST_CHUNK), then cancel
+        write_encrypted_offline_frame(
+            &mut client,
+            &mut ctx,
+            &OfflineFrame {
+                version: Some(OfflineFrame::VERSION_V1),
+                v1: Some(OfflineV1Frame {
+                    r#type: Some(OfflineV1Frame::TYPE_PAYLOAD_TRANSFER),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PayloadTransferFrame::PACKET_TYPE_DATA),
+                        payload_header: Some(PayloadHeader {
+                            id: Some(file_pid),
+                            r#type: Some(PayloadHeader::TYPE_FILE),
+                            total_size: Some(1024),
+                            ..Default::default()
+                        }),
+                        payload_chunk: Some(PayloadChunk {
+                            flags: Some(0),
+                            offset: Some(0),
+                            body: Some(vec![0xAA; 128]),
+                            index: Some(0),
+                        }),
+                        control_message: None,
+                    }),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        write_sharing_frame(
+            &mut client,
+            &mut ctx,
+            SharingV1Frame {
+                r#type: Some(SharingV1Frame::TYPE_CANCEL),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let meta = server_task.await.unwrap();
+        decider.await.unwrap();
+        assert_eq!(meta.status, TransferStatus::Cancelled);
+        assert!(
+            !save_dir.join("partial_video.mp4").exists(),
+            "partial file should be removed on cancel"
+        );
     }
 }
