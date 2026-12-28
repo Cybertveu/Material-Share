@@ -220,7 +220,11 @@ class DesktopShell {
               });
             } else {
               event.request.cancel();
-              unawaited(quitApp());
+              if (_onQuit != null) {
+                _onQuit!.call();
+              } else {
+                unawaited(quitApp());
+              }
             }
           }
         });

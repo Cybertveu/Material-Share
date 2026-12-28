@@ -1,10 +1,14 @@
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 #[cfg(target_os = "linux")]
 use std::{
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
 };
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -48,7 +52,7 @@ pub enum MdnsDiscoveryEvent {
 pub struct MdnsManager {
     daemon: Option<ServiceDaemon>,
     advertised_fullname: Option<String>,
-    local_endpoint_id: String,
+    local_endpoint_id: Arc<Mutex<String>>,
     #[cfg(target_os = "linux")]
     use_avahi: bool,
     #[cfg(target_os = "linux")]
@@ -98,7 +102,7 @@ impl MdnsManager {
         Self {
             daemon,
             advertised_fullname: None,
-            local_endpoint_id,
+            local_endpoint_id: Arc::new(Mutex::new(local_endpoint_id)),
             #[cfg(target_os = "linux")]
             use_avahi,
             #[cfg(target_os = "linux")]
@@ -174,7 +178,15 @@ impl MdnsManager {
         self.advertising_status().0
     }
 
+    pub fn set_local_endpoint_id(&self, eid: &str) {
+        if let Ok(mut guard) = self.local_endpoint_id.lock() {
+            guard.clear();
+            guard.push_str(eid);
+        }
+    }
+
     pub fn start_advertising(&mut self, endpoint_info: &EndpointInfo, port: u16) -> Result<(), String> {
+        self.set_local_endpoint_id(&endpoint_info.endpoint_id);
         let instance_name = endpoint_info.encode_instance_name();
         let txt_n = endpoint_info.encode_txt_n();
 
@@ -297,12 +309,14 @@ impl MdnsManager {
         };
 
         let fullname = service_info.get_fullname().to_string();
-        // Per mdns-sd docs: calling `register()` directly updates an existing service
-        // without triggering RFC 6762 probe conflicts (`(2)` suffix) against router caches.
-        // Only unregister when the fullname itself actually changed.
+        // When rotating endpoint_id (e.g. visibility change), unregister the previous fullname
+        // and wait for the mDNS Goodbye packet (TTL=0) to be transmitted before registering
+        // the new instance so Android NsdManager drops the old entry cleanly.
         if let Some(prev) = self.advertised_fullname.as_deref() {
             if prev != fullname {
-                let _ = daemon.unregister(prev);
+                if let Ok(rx) = daemon.unregister(prev) {
+                    let _ = rx.recv_timeout(Duration::from_millis(300));
+                }
             }
         }
         daemon
@@ -328,7 +342,9 @@ impl MdnsManager {
             return;
         }
         if let (Some(daemon), Some(fullname)) = (&self.daemon, self.advertised_fullname.take()) {
-            let _ = daemon.unregister(&fullname);
+            if let Ok(rx) = daemon.unregister(&fullname) {
+                let _ = rx.recv_timeout(Duration::from_millis(300));
+            }
             debug!("mDNS advertising stopped: {fullname}");
         }
     }
@@ -347,7 +363,7 @@ impl MdnsManager {
             .map_err(|e| format!("mDNS browse failed: {e}"))?;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let local_eid = self.local_endpoint_id.clone();
+        let local_eid = Arc::clone(&self.local_endpoint_id);
 
         std::thread::Builder::new()
             .name("nearby-mdns-browser".into())
@@ -364,7 +380,11 @@ impl MdnsManager {
                             else {
                                 continue;
                             };
-                            if ep_info.endpoint_id == local_eid {
+                            if local_eid
+                                .lock()
+                                .ok()
+                                .is_some_and(|id| *id == ep_info.endpoint_id)
+                            {
                                 continue;
                             }
                             let service_ips: Vec<IpAddr> = info
@@ -437,7 +457,7 @@ impl MdnsManager {
         *self.avahi_browse_child.lock().unwrap() = Some(child);
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let local_eid = self.local_endpoint_id.clone();
+        let local_eid = Arc::clone(&self.local_endpoint_id);
 
         std::thread::Builder::new()
             .name("nearby-avahi-browser".into())
@@ -454,7 +474,11 @@ impl MdnsManager {
                             ip,
                             port,
                         } => {
-                            if endpoint_info.endpoint_id == local_eid {
+                            if local_eid
+                                .lock()
+                                .ok()
+                                .is_some_and(|id| *id == endpoint_info.endpoint_id)
+                            {
                                 continue;
                             }
                             let local_ips = get_all_local_ips();
@@ -503,9 +527,17 @@ impl MdnsManager {
 impl Drop for MdnsManager {
     fn drop(&mut self) {
         self.stop_browsing();
+        let had_mdns_sd_adv = self.daemon.is_some() && self.advertised_fullname.is_some();
         self.stop_advertising();
+        if had_mdns_sd_adv {
+            // Allow mdns-sd's scheduled 120ms Goodbye (TTL=0) retransmission to flush
+            // over Wi-Fi/LAN before shutting down the socket so peers drop stale entries.
+            std::thread::sleep(Duration::from_millis(160));
+        }
         if let Some(daemon) = self.daemon.take() {
-            let _ = daemon.shutdown();
+            if let Ok(rx) = daemon.shutdown() {
+                let _ = rx.recv_timeout(Duration::from_millis(300));
+            }
         }
     }
 }

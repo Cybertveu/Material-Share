@@ -130,23 +130,32 @@ pub fn build_fast_init_service_data(silent: bool) -> [u8; 24] {
 }
 
 /// Builds the Google Nearby Connections BLE v2 extended advertisement payload carried
-/// inside `0xFEF3` Service Data (`0x16`), matching `google/nearby` `ble_advertisement.cc`
-/// and observed live in `nearby_share.exe` logs.
-pub fn build_nearby_ble_v2_service_data(endpoint_info: &EndpointInfo) -> Vec<u8> {
+/// inside `0xFEF3` Service Data (`0x16`), matching `google/nearby`'s
+/// `connections/implementation/ble_advertisement.cc` (inner) and
+/// `connections/implementation/mediums/ble/ble_advertisement.cc` (outer).
+pub fn build_nearby_ble_v2_service_data(
+    endpoint_info: &EndpointInfo,
+    bluetooth_mac: [u8; 6],
+) -> Vec<u8> {
     let sharing_adv = endpoint_info.advertisement.to_bytes();
+    let adv_slice = &sharing_adv[..sharing_adv.len().min(255)];
 
-    // Inner Connections BLE advertisement:
+    // Inner Connections BLE advertisement (`fast_advertisement = false`):
     // [0x23][service_id_hash:3][endpoint_id:4][adv_len:1][sharing_adv...]
-    let mut inner = Vec::with_capacity(1 + 3 + 4 + 1 + sharing_adv.len());
+    // [bluetooth_mac:6][uwb_addr_len:1=0][extra_field:1=0]
+    let mut inner = Vec::with_capacity(1 + 3 + 4 + 1 + adv_slice.len() + 6 + 1 + 1);
     inner.push(0x23); // version=1, pcp=P2P_POINT_TO_POINT(3)
     inner.extend_from_slice(&endpoint_info.service_hash);
     let mut eid = endpoint_info.endpoint_id.as_bytes().to_vec();
     eid.resize(4, b'0');
     inner.extend_from_slice(&eid[..4]);
-    inner.push(sharing_adv.len().min(255) as u8);
-    inner.extend_from_slice(&sharing_adv[..sharing_adv.len().min(255)]);
+    inner.push(adv_slice.len() as u8);
+    inner.extend_from_slice(adv_slice);
+    inner.extend_from_slice(&bluetooth_mac);
+    inner.push(0x00); // uwb_address length = 0
+    inner.push(0x00); // extra_field (web_rtc_connectable = 0)
 
-    // Outer BLE v2 Advertisement wrapper (`ble_advertisement.cc`):
+    // Outer BLE v2 Advertisement wrapper (`mediums/ble/ble_advertisement.cc`):
     // version = 2 (0b010 << 5 = 0x40), socket_version = 2 (0b010 << 2 = 0x08), fast = 0 -> 0x48
     let mut outer = Vec::with_capacity(1 + 3 + 4 + inner.len() + 2);
     outer.push(0x48);
@@ -912,9 +921,18 @@ impl BleManager {
         }
     }
 
-    pub fn start_nearby_advertising(&mut self, endpoint_info: &EndpointInfo) {
+    pub fn start_nearby_advertising(
+        &mut self,
+        endpoint_info: &EndpointInfo,
+        bluetooth_mac: Option<[u8; 6]>,
+    ) {
         self.stop_nearby_advertising();
-        let payload = build_nearby_ble_v2_service_data(endpoint_info);
+        // Only advertise BLE 0xFEF3 when we have a valid Bluetooth Classic MAC and active
+        // RFCOMM server; otherwise peers would see an unconnectable BLE GATT-only ghost.
+        let Some(mac) = bluetooth_mac.filter(|m| *m != [0u8; 6]) else {
+            return;
+        };
+        let payload = build_nearby_ble_v2_service_data(endpoint_info, mac);
         let extended = payload.len() + 2 > 27;
         match platform::PlatformBlePublisher::start(NEARBY_CONNECTIONS_BLE_UUID, &payload, extended)
         {
@@ -1072,12 +1090,18 @@ mod tests {
             vendor_id: 0,
         };
         let ep = EndpointInfo::new("3QJQ".to_string(), adv);
-        let data = build_nearby_ble_v2_service_data(&ep);
+        let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let data = build_nearby_ble_v2_service_data(&ep, mac);
         assert_eq!(data[0], 0x48);
         assert_eq!(&data[1..4], &[0xFC, 0x9F, 0x5E]);
         assert_eq!(data[8], 0x23);
         assert_eq!(&data[9..12], &[0xFC, 0x9F, 0x5E]);
         assert_eq!(&data[12..16], b"3QJQ");
+        let inner_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        // Trailing bytes of inner: [bt_mac:6][uwb_len:1=0][extra_field:1=0]
+        assert_eq!(&data[8 + inner_len - 8..8 + inner_len - 2], &mac);
+        assert_eq!(data[8 + inner_len - 2], 0x00);
+        assert_eq!(data[8 + inner_len - 1], 0x00);
 
         let mut section = Vec::with_capacity(2 + data.len());
         section.extend_from_slice(&NEARBY_CONNECTIONS_BLE_UUID.to_le_bytes());
@@ -1088,6 +1112,7 @@ mod tests {
             parsed.endpoint_info.advertisement.device_name.as_deref(),
             Some("My PC")
         );
+        assert_eq!(parsed.bluetooth_mac, Some(mac));
         assert_eq!(parsed.rssi, -52);
     }
 }

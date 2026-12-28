@@ -25,8 +25,8 @@ use crate::{
     },
     crypto::certificates::{PrivateCertificate, PublicCertificate},
     diagnostics::{
-        collect_system_health, format_bt_mac, generate_dump_report, parse_bt_mac,
-        probe_radio_status,
+        collect_system_health, format_bt_mac, generate_dump_report, local_bluetooth_mac,
+        parse_bt_mac, probe_radio_status,
     },
     models::{
         AccountInfo, AppSettings, Attachment, CoreEvent, DeviceType, FileType, RadioStatus,
@@ -153,6 +153,7 @@ struct CoreState {
     listening_port: u16,
     tcp_dual_stack: bool,
     local_endpoint_id: String,
+    rfcomm_bt_mac: Option<[u8; 6]>,
     last_advertised_key: Option<AdvertisingKey>,
     last_incoming_error: Option<String>,
     high_vis_cancel: Option<oneshot::Sender<()>>,
@@ -235,6 +236,7 @@ impl NearbyService {
             listening_port,
             tcp_dual_stack,
             local_endpoint_id: local_endpoint_id.clone(),
+            rfcomm_bt_mac: None,
             last_advertised_key: None,
             last_incoming_error: None,
             high_vis_cancel: None,
@@ -406,18 +408,24 @@ impl NearbyService {
             let bridge_bt = event_bridge_tx.clone();
             let next_id_bt = Arc::clone(&next_target_id);
             let rfcomm_slot = Arc::clone(&rfcomm_server);
+            let ble_bt = Arc::clone(&ble);
             runtime.spawn(async move {
                 let (init_tx, init_rx) = oneshot::channel();
                 std::thread::Builder::new()
                     .name("bt-rfcomm-init".into())
                     .spawn(move || {
                         let res = BluetoothRfcommServer::start(rt_handle);
-                        let _ = init_tx.send(res);
+                        let mac = if res.is_ok() {
+                            local_bluetooth_mac()
+                        } else {
+                            None
+                        };
+                        let _ = init_tx.send((res, mac));
                     })
                     .ok();
-                let (srv, mut rx) = match init_rx.await {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(e)) => {
+                let ((srv, mut rx), bt_mac) = match init_rx.await {
+                    Ok((Ok(pair), mac)) => (pair, mac),
+                    Ok((Err(e), _)) => {
                         info!("Bluetooth Classic RFCOMM server unavailable: {e}");
                         return;
                     }
@@ -426,6 +434,24 @@ impl NearbyService {
                     }
                 };
                 *rfcomm_slot.lock().unwrap() = Some(srv);
+                if let Some(mac) = bt_mac {
+                    let adv_now = {
+                        let mut st = state_bt.lock().unwrap();
+                        st.rfcomm_bt_mac = Some(mac);
+                        let should_adv = st.settings.visibility.is_advertising()
+                            || st
+                                .active_qr
+                                .as_ref()
+                                .is_some_and(|q| q.role == QrSessionRole::Receiver);
+                        should_adv.then(|| build_local_endpoint_info(&st))
+                    };
+                    if let Some(ep_info) = adv_now {
+                        ble_bt
+                            .lock()
+                            .unwrap()
+                            .start_nearby_advertising(&ep_info, Some(mac));
+                    }
+                }
                 while let Some(conn) = rx.recv().await {
                     let target_id = next_id_bt.fetch_add(1, Ordering::Relaxed);
                     let (decision_tx, decision_rx) = oneshot::channel();
@@ -674,7 +700,7 @@ impl NearbyService {
                     tokio::select! {
                         _ = cancel_rx => {}
                         _ = sleep(Duration::from_secs(secs)) => {
-                            let (ep_info, port, should_adv, adv_key) = {
+                            let (ep_info, port, should_adv, adv_key, bt_mac) = {
                                 let mut st = state_clone.lock().unwrap();
                                 st.settings.visibility = st.settings.fallback_visibility;
                                 st.settings.high_visibility_expiration_ms = None;
@@ -692,11 +718,15 @@ impl NearbyService {
                                         .active_qr
                                         .as_ref()
                                         .is_some_and(|q| q.role == QrSessionRole::Receiver);
+                                if should_adv && st.last_advertised_key.is_some() {
+                                    st.local_endpoint_id = generate_endpoint_id();
+                                }
                                 (
                                     build_local_endpoint_info(&st),
                                     st.listening_port,
                                     should_adv,
                                     compute_advertising_key(&st),
+                                    st.rfcomm_bt_mac,
                                 )
                             };
                             let started = {
@@ -704,7 +734,7 @@ impl NearbyService {
                                 let mut ble_guard = ble_clone.lock().unwrap();
                                 if should_adv {
                                     let _ = mdns_guard.start_advertising(&ep_info, port);
-                                    ble_guard.start_nearby_advertising(&ep_info);
+                                    ble_guard.start_nearby_advertising(&ep_info, bt_mac);
                                     true
                                 } else {
                                     mdns_guard.stop_advertising();
@@ -1427,15 +1457,9 @@ impl NearbyService {
     }
 
     fn refresh_advertising(&self) {
-        let (is_avahi, adv_active) = {
-            let mut mdns_guard = self.mdns.lock().unwrap();
-            (
-                mdns_guard.is_avahi_backend(),
-                mdns_guard.is_advertising_active(),
-            )
-        };
+        let adv_active = self.mdns.lock().unwrap().is_advertising_active();
 
-        let (ep_info, port, should_adv, adv_key, skip_restart) = {
+        let (ep_info, port, should_adv, adv_key, skip_restart, bt_mac) = {
             let mut st = self.state.lock().unwrap();
             let should_adv = st.settings.visibility.is_advertising()
                 || st
@@ -1445,10 +1469,12 @@ impl NearbyService {
             let adv_key = compute_advertising_key(&st);
             let skip_restart =
                 should_adv && adv_active && st.last_advertised_key.as_ref() == Some(&adv_key);
-            // When restarting Avahi publishing with a changed key, rotate the 4-char endpoint_id
-            // so `avahi-publish-service` never hits an RFC 6762 local/LAN name collision and
-            // appends ` #2` (which breaks Android Quick Share base64url instance decoding).
-            if should_adv && !skip_restart && is_avahi && st.last_advertised_key.is_some() {
+            // Rotate the 4-char endpoint_id on every visibility/name/QR advertising change
+            // across all OSes (matching google/nearby StopAdvertising -> StartAdvertising):
+            // - Android NsdManager & Nearby Connections cache endpoints by fullname/endpoint_id
+            //   and ignore in-place TXT updates when switching YourDevices -> Everyone;
+            // - Linux Avahi also avoids RFC 6762 local name collisions (` #2`).
+            if should_adv && !skip_restart && st.last_advertised_key.is_some() {
                 st.local_endpoint_id = generate_endpoint_id();
             }
             (
@@ -1457,6 +1483,7 @@ impl NearbyService {
                 should_adv,
                 adv_key,
                 skip_restart,
+                st.rfcomm_bt_mac,
             )
         };
         if skip_restart {
@@ -1469,7 +1496,7 @@ impl NearbyService {
                 if let Err(e) = mdns_guard.start_advertising(&ep_info, port) {
                     warn!("mDNS advertising update failed: {e}");
                 }
-                ble_guard.start_nearby_advertising(&ep_info);
+                ble_guard.start_nearby_advertising(&ep_info, bt_mac);
             } else {
                 mdns_guard.stop_advertising();
                 ble_guard.stop_nearby_advertising();
@@ -1643,7 +1670,7 @@ async fn run_cloud_sync(
         Ok(downloaded) => {
             let total = downloaded.len();
             let self_count = downloaded.iter().filter(|c| c.for_self_share).count();
-            let (ep_info, port, should_adv, adv_key, already_same_key) = {
+            let (ep_info, port, should_adv, adv_key, already_same_key, bt_mac) = {
                 let mut st = state.lock().unwrap();
                 st.certs.public_certs = downloaded;
                 let _ = storage.save_certificates(&st.certs);
@@ -1685,12 +1712,16 @@ async fn run_cloud_sync(
                         .is_some_and(|q| q.role == QrSessionRole::Receiver);
                 let adv_key = compute_advertising_key(&st);
                 let already_same_key = st.last_advertised_key.as_ref() == Some(&adv_key);
+                if should_adv && !already_same_key && st.last_advertised_key.is_some() {
+                    st.local_endpoint_id = generate_endpoint_id();
+                }
                 (
                     build_local_endpoint_info(&st),
                     st.listening_port,
                     should_adv,
                     adv_key,
                     already_same_key,
+                    st.rfcomm_bt_mac,
                 )
             };
 
@@ -1700,7 +1731,7 @@ async fn run_cloud_sync(
                     let mut ble_guard = ble.lock().unwrap();
                     if !already_same_key || !mdns_guard.is_advertising_active() {
                         let _ = mdns_guard.start_advertising(&ep_info, port);
-                        ble_guard.start_nearby_advertising(&ep_info);
+                        ble_guard.start_nearby_advertising(&ep_info, bt_mac);
                         true
                     } else {
                         false
