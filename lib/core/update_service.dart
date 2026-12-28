@@ -14,7 +14,7 @@ import 'models.dart';
 import 'release_signature.dart';
 
 /// Current Material Share version (kept in sync with `pubspec.yaml` and `material_share.iss`).
-const String currentAppVersion = '1.3.4';
+const String currentAppVersion = '1.3.5';
 
 class UpdateInfo {
   const UpdateInfo({
