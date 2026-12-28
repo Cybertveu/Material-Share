@@ -20,7 +20,7 @@
 
 ## Установка
 
-Готовые сборки и контрольные суммы (`SHA256SUMS`, `SHA256SUMS.sig`) публикуются на странице [Releases](https://github.com/Gitveu/Material-Share/releases):
+Готовые сборки и контрольные суммы (`SHA256SUMS`, `SHA256SUMS.sig`) публикуются на странице [Releases](https://github.com/Cybertveu/Material-Share/releases):
 
 - **Windows:** `MaterialShare-Setup-Windows-x64.exe` (установщик Inno Setup) или `MaterialShare-Portable-Windows-x64.zip`
 - **macOS:** `MaterialShare-macOS-arm64.dmg` (Apple Silicon) или `MaterialShare-macOS-x86_64.dmg` (Intel)
@@ -29,7 +29,7 @@
 ### NixOS (`flake.nix`)
 
 ```nix
-inputs.material-share.url = "github:Gitveu/Material-Share";
+inputs.material-share.url = "github:Cybertveu/Material-Share";
 ```
 
 Включите модуль в конфигурации NixOS (при `openFirewall = true` автоматически открывается UDP-порт 5353 для mDNS):

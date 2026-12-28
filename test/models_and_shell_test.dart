@@ -72,7 +72,7 @@ void main() {
         'kind': 'text',
         'id': 2,
         'title': 'Repo',
-        'text_body': 'https://github.com/Gitveu/Material-Share',
+        'text_body': 'https://github.com/Cybertveu/Material-Share',
         'text_type': 'url',
       });
       expect(text.textType, TextType.url);
@@ -105,12 +105,21 @@ void main() {
     });
 
     test('UpdateService targets Material-Share repo and compares v1.0 tags', () {
-      expect(UpdateService.owner, 'Gitveu');
+      expect(UpdateService.owner, 'Cybertveu');
       expect(UpdateService.repo, 'Material-Share');
       expect(UpdateService.isNewerRelease('v1.0', '1.0.0'), isFalse);
       expect(UpdateService.isNewerRelease('v1.0.1', '1.0.0'), isTrue);
       expect(UpdateService.isNewerRelease('v1.1', '1.0.0'), isTrue);
       expect(UpdateService.isNewerRelease('v0.9', '1.0.0'), isFalse);
+    });
+
+    test('formatCoreError localizes RFCOMM_UNAVAILABLE in RU and EN', () {
+      final en = AppStrings.forMode('en');
+      final ru = AppStrings.forMode('ru');
+      expect(en.formatCoreError('RFCOMM_UNAVAILABLE'), contains('Bluetooth'));
+      expect(en.formatCoreError('RFCOMM_UNAVAILABLE'), contains('Quick Share'));
+      expect(ru.formatCoreError('RFCOMM_UNAVAILABLE'), contains('Bluetooth'));
+      expect(ru.formatCoreError('RFCOMM_UNAVAILABLE'), contains('Quick Share'));
     });
   });
 

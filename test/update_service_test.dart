@@ -136,7 +136,7 @@ void main() {
       latestVersion: 'v1.0.2758',
       downloadUrl: 'https://example.com/MaterialShare-Setup-Windows-x64.exe',
       releaseNotes:
-          '## Изменения\n- Улучшена скорость передачи\n\n**Full Changelog**: https://github.com/Gitveu/Material-Share/compare/v1.2...v1.3',
+          '## Изменения\n- Улучшена скорость передачи\n\n**Full Changelog**: https://github.com/Cybertveu/Material-Share/compare/v1.2...v1.3',
       assetSize: 13 * 1024 * 1024,
       assetName: 'MaterialShare-Setup-Windows-x64.exe',
     );

@@ -2033,6 +2033,7 @@ class _QuickShareTargetAvatar extends StatelessWidget {
     final tr = AppStrings.of(context);
     final isTransferring = activeMeta != null;
 
+    final isBluetoothIdle = activeMeta == null && target.medium == 'BLUETOOTH';
     String statusText;
     if (activeMeta != null) {
       if (activeMeta!.status == TransferStatus.inProgress) {
@@ -2041,18 +2042,16 @@ class _QuickShareTargetAvatar extends StatelessWidget {
       } else {
         statusText = tr.transferStatusLabel(activeMeta!.status);
       }
-    } else if (target.medium == 'BLUETOOTH') {
-      statusText = target.forSelfShare
-          ? '${tr.yourDeviceBadge} · Bluetooth'
-          : 'Bluetooth';
     } else if (target.forSelfShare) {
       statusText = tr.yourDeviceBadge;
+    } else if (isBluetoothIdle) {
+      statusText = 'Bluetooth';
     } else {
       statusText = _deviceTypeLabel(tr, target.deviceType);
     }
 
     return SizedBox(
-      width: 108,
+      width: 120,
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
         onTap: (canSend || isTransferring) ? onTap : null,
@@ -2111,15 +2110,32 @@ class _QuickShareTargetAvatar extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
               const SizedBox(height: 2),
-              Text(
-                statusText,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: isTransferring ? cs.primary : cs.onSurfaceVariant,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (isBluetoothIdle) ...[
+                    Icon(
+                      Icons.bluetooth_rounded,
+                      size: 13,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 2),
+                  ],
+                  Flexible(
+                    child: Text(
+                      statusText,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color:
+                            isTransferring ? cs.primary : cs.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
               ),
             ],
           ),

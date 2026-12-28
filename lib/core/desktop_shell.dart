@@ -264,7 +264,7 @@ class DesktopShell {
           ),
           windows: WindowsInitializationSettings(
             appName: 'Material Share',
-            appUserModelId: 'Gitveu.MaterialShare.Desktop',
+            appUserModelId: 'Cybertveu.MaterialShare.Desktop',
             guid: '7a1e6b24-8e6a-47f2-9d1c-4c129d3b82a4',
           ),
         );

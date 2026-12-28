@@ -119,7 +119,7 @@ void main() {
                   result = await showDialog(
                     context: ctx,
                     builder: (_) => const ComposeTextDialog(
-                      initialBody: 'https://github.com/Gitveu/Material-Share',
+                      initialBody: 'https://github.com/Cybertveu/Material-Share',
                     ),
                   );
                 },
@@ -139,7 +139,7 @@ void main() {
 
       expect(result, isNotNull);
       expect(result!.type, TextType.url);
-      expect(result!.body, 'https://github.com/Gitveu/Material-Share');
+      expect(result!.body, 'https://github.com/Cybertveu/Material-Share');
     });
 
     testWidgets('ComposeWifiDialog returns SSID and password', (tester) async {
@@ -253,7 +253,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         controller.stagedTextBody,
-        'https://github.com/Gitveu/Material-Share',
+        'https://github.com/Cybertveu/Material-Share',
       );
 
       controller.dispose();
@@ -323,7 +323,7 @@ class _HistoryMockBackend extends MockNearbyCoreBackend {
           id: 2,
           displayName: 'Link',
           size: 32,
-          textBody: 'https://github.com/Gitveu/Material-Share',
+          textBody: 'https://github.com/Cybertveu/Material-Share',
           textType: TextType.url,
         ),
       ],

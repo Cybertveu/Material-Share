@@ -573,6 +573,11 @@ class AppStrings {
           ? 'Передача прервана: устройство перестало отвечать.'
           : 'Transfer interrupted: peer stopped responding.';
     }
+    if (raw.contains('RFCOMM_UNAVAILABLE')) {
+      return isRu
+          ? 'Не удалось подключиться по Bluetooth — откройте Quick Share на устройстве или подключите оба устройства к одной сети Wi-Fi.'
+          : 'Could not connect over Bluetooth — make sure Quick Share is open on the device or both devices share the same Wi-Fi.';
+    }
     return raw;
   }
 

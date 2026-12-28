@@ -755,17 +755,17 @@ class _SettingsPageState extends State<SettingsPage> {
                                 _LinkAboutTile(
                                   icon: Icons.person_outline_rounded,
                                   title: tr.authorTitle,
-                                  subtitle: 'Gitveu · github.com/Gitveu',
+                                  subtitle: 'Cybertveu · github.com/Cybertveu',
                                   onTap: () => DesktopShell.openUrl(
-                                    'https://github.com/Gitveu',
+                                    'https://github.com/Cybertveu',
                                   ),
                                 ),
                                 _LinkAboutTile(
                                   icon: Icons.code_rounded,
                                   title: tr.repositoryTitle,
-                                  subtitle: 'github.com/Gitveu/Material-Share',
+                                  subtitle: 'github.com/Cybertveu/Material-Share',
                                   onTap: () => DesktopShell.openUrl(
-                                    'https://github.com/Gitveu/Material-Share',
+                                    'https://github.com/Cybertveu/Material-Share',
                                   ),
                                 ),
                                 _LinkAboutTile(

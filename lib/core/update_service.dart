@@ -60,14 +60,14 @@ class UpdateCheckException implements Exception {
 }
 
 /// Cross-platform GitHub Releases updater modeled after `keqdroid`:
-/// - Checks `https://api.github.com/repos/Gitveu/Material-Share/releases/latest`
+/// - Checks `https://api.github.com/repos/Cybertveu/Material-Share/releases/latest`
 /// - Picks platform asset automatically (Windows Inno Setup vs Portable ZIP, macOS DMG, Linux tar.gz)
 /// - Downloads with live progress and applies silently on Windows (relaunching the app afterwards)
 /// - Persists skipped versions & auto-prompt cooldown in `<appSupport>/update_state.json`
 class UpdateService {
   UpdateService._();
 
-  static const owner = 'Gitveu';
+  static const owner = 'Cybertveu';
   static const repo = 'Material-Share';
 
   static final _releaseTagPattern = RegExp(

@@ -20,7 +20,7 @@ Cross-platform Google Quick Share / Nearby Sharing desktop client for Windows, m
 
 ## Installation
 
-Prebuilt binaries and checksums (`SHA256SUMS`, `SHA256SUMS.sig`) are available on the [Releases](https://github.com/Gitveu/Material-Share/releases) page:
+Prebuilt binaries and checksums (`SHA256SUMS`, `SHA256SUMS.sig`) are available on the [Releases](https://github.com/Cybertveu/Material-Share/releases) page:
 
 - **Windows:** `MaterialShare-Setup-Windows-x64.exe` (Inno Setup installer) or `MaterialShare-Portable-Windows-x64.zip`
 - **macOS:** `MaterialShare-macOS-arm64.dmg` (Apple Silicon) or `MaterialShare-macOS-x86_64.dmg` (Intel)
@@ -29,7 +29,7 @@ Prebuilt binaries and checksums (`SHA256SUMS`, `SHA256SUMS.sig`) are available o
 ### NixOS (`flake.nix`)
 
 ```nix
-inputs.material-share.url = "github:Gitveu/Material-Share";
+inputs.material-share.url = "github:Cybertveu/Material-Share";
 ```
 
 Enable the module in your NixOS configuration (opens UDP port 5353 for mDNS when `openFirewall` is enabled):

@@ -142,6 +142,7 @@ struct CoreState {
     discovered_endpoints: HashMap<i64, EndpointInfo>,
     target_public_certs: HashMap<i64, PublicCertificate>,
     fullname_to_target_id: HashMap<String, i64>,
+    ble_last_seen: HashMap<String, std::time::Instant>,
     active_transfers: HashMap<i64, TransferMetadata>,
     active_transfer_targets: HashMap<i64, ShareTarget>,
     session_controls: HashMap<i64, ActiveSessionControl>,
@@ -168,6 +169,7 @@ pub struct NearbyService {
     rfcomm_server: Arc<Mutex<Option<BluetoothRfcommServer>>>,
     rfcomm_task: Mutex<Option<JoinHandle<()>>>,
     browser_task: Mutex<Option<JoinHandle<()>>>,
+    ble_reaper_task: Mutex<Option<JoinHandle<()>>>,
     event_bridge_tx: mpsc::UnboundedSender<SessionEvent>,
 }
 
@@ -222,6 +224,7 @@ impl NearbyService {
             discovered_endpoints: HashMap::new(),
             target_public_certs: HashMap::new(),
             fullname_to_target_id: HashMap::new(),
+            ble_last_seen: HashMap::new(),
             active_transfers: HashMap::new(),
             active_transfer_targets: HashMap::new(),
             session_controls: HashMap::new(),
@@ -528,6 +531,7 @@ impl NearbyService {
             rfcomm_server,
             rfcomm_task: Mutex::new(Some(rfcomm_task)),
             browser_task: Mutex::new(None),
+            ble_reaper_task: Mutex::new(None),
             event_bridge_tx,
         };
 
@@ -800,6 +804,8 @@ impl NearbyService {
                 };
 
                 let ble_key = format!("ble:{}", peer.endpoint_info.endpoint_id);
+                st.ble_last_seen
+                    .insert(ble_key.clone(), std::time::Instant::now());
                 let is_update;
                 let target_id = if let Some(&existing_id) = st.fullname_to_target_id.get(&ble_key) {
                     is_update = true;
@@ -829,6 +835,17 @@ impl NearbyService {
                     medium: "BLUETOOTH".into(),
                 };
 
+                let target_changed = st
+                    .discovered_targets
+                    .get(&target_id)
+                    .is_none_or(|prev| {
+                        prev.device_name != target.device_name
+                            || prev.is_known != target.is_known
+                            || prev.for_self_share != target.for_self_share
+                            || prev.ip_address != target.ip_address
+                            || prev.device_type != target.device_type
+                    });
+
                 st.discovered_endpoints
                     .insert(target_id, peer.endpoint_info);
                 if let Some(cert) = matched_cert {
@@ -838,8 +855,10 @@ impl NearbyService {
                 }
                 st.discovered_targets.insert(target_id, target.clone());
                 if is_update {
-                    st.events
-                        .push_back(CoreEvent::ShareTargetUpdated { target });
+                    if target_changed {
+                        st.events
+                            .push_back(CoreEvent::ShareTargetUpdated { target });
+                    }
                 } else {
                     st.events
                         .push_back(CoreEvent::ShareTargetDiscovered { target });
@@ -887,6 +906,7 @@ impl NearbyService {
                         // If this peer was previously discovered over BLE/Bluetooth, upgrade it by
                         // removing the slower BLE entry now that Wi-Fi LAN is available.
                         let ble_key = format!("ble:{}", endpoint_info.endpoint_id);
+                        st.ble_last_seen.remove(&ble_key);
                         if let Some(ble_target_id) = st.fullname_to_target_id.remove(&ble_key) {
                             st.discovered_targets.remove(&ble_target_id);
                             st.discovered_endpoints.remove(&ble_target_id);
@@ -959,6 +979,37 @@ impl NearbyService {
         });
 
         *self.browser_task.lock().unwrap() = Some(handle);
+
+        // Expire BLE targets that stopped advertising so users don't click stale Bluetooth peers.
+        let state_reaper = Arc::clone(&self.state);
+        let reaper_handle = self.runtime.spawn(async move {
+            const BLE_PEER_TTL: Duration = Duration::from_secs(20);
+            loop {
+                sleep(Duration::from_secs(5)).await;
+                let mut st = state_reaper.lock().unwrap();
+                if !st.send_surface_registered {
+                    break;
+                }
+                let now = std::time::Instant::now();
+                let stale_keys: Vec<String> = st
+                    .ble_last_seen
+                    .iter()
+                    .filter(|(_, seen)| now.duration_since(**seen) > BLE_PEER_TTL)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in stale_keys {
+                    st.ble_last_seen.remove(&key);
+                    if let Some(target_id) = st.fullname_to_target_id.remove(&key) {
+                        st.discovered_targets.remove(&target_id);
+                        st.discovered_endpoints.remove(&target_id);
+                        st.target_public_certs.remove(&target_id);
+                        st.events
+                            .push_back(CoreEvent::ShareTargetLost { target_id });
+                    }
+                }
+            }
+        });
+        *self.ble_reaper_task.lock().unwrap() = Some(reaper_handle);
         Ok(())
     }
 
@@ -970,6 +1021,7 @@ impl NearbyService {
             st.discovered_endpoints.clear();
             st.target_public_certs.clear();
             st.fullname_to_target_id.clear();
+            st.ble_last_seen.clear();
         }
         self.mdns.lock().unwrap().stop_browsing();
         {
@@ -978,6 +1030,9 @@ impl NearbyService {
             ble_guard.stop_nearby_scanning();
         }
         if let Some(h) = self.browser_task.lock().unwrap().take() {
+            h.abort();
+        }
+        if let Some(h) = self.ble_reaper_task.lock().unwrap().take() {
             h.abort();
         }
     }
@@ -1037,11 +1092,25 @@ impl NearbyService {
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let cfg = {
             let mut st = self.state.lock().unwrap();
-            let target = st
+            let mut target = st
                 .discovered_targets
                 .get(&req.target_id)
                 .cloned()
                 .ok_or_else(|| format!("Target {} not found", req.target_id))?;
+
+            // Prefer a faster Wi-Fi LAN route if the same endpoint is also known via mDNS.
+            if target.medium == "BLUETOOTH" && !target.endpoint_id.is_empty() {
+                if let Some(wifi_peer) = st.discovered_targets.values().find(|t| {
+                    t.endpoint_id == target.endpoint_id
+                        && t.medium != "BLUETOOTH"
+                        && t.ip_address.is_some()
+                        && t.port.is_some()
+                }) {
+                    target.ip_address = wifi_peer.ip_address.clone();
+                    target.port = wifi_peer.port;
+                    target.medium = wifi_peer.medium.clone();
+                }
+            }
 
             st.session_controls.insert(
                 req.target_id,

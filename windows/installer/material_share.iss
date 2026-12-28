@@ -3,8 +3,8 @@
 
 #define MyAppName "Material Share"
 #define MyAppVersion "1.3.3"
-#define MyAppPublisher "Gitveu"
-#define MyAppURL "https://github.com/Gitveu/Material-Share"
+#define MyAppPublisher "Cybertveu"
+#define MyAppURL "https://github.com/Cybertveu/Material-Share"
 #define MyAppExeName "material_share.exe"
 
 [Setup]

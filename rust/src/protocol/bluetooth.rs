@@ -1,9 +1,9 @@
 use tokio::io::DuplexStream;
 
-/// Standard Google Nearby Connections RFCOMM Service UUID for `"NEARBY_SHARING"`
-/// (`UUID.nameUUIDFromBytes("NEARBY_SHARING")`, RFC 4122 UUIDv3):
-/// `cec61566-dc19-30a3-b66c-1de5cdc9a323`.
-pub const NEARBY_SHARING_RFCOMM_UUID_U128: u128 = 0xcec6_1566_dc19_30a3_b66c_1de5_cdc9_a323;
+/// Standard Google Nearby Connections RFCOMM Service UUID for `"NearbySharing"`
+/// (`UUID.nameUUIDFromBytes("NearbySharing")`, RFC 4122 UUIDv3):
+/// `a82efa21-ae5c-3dde-9bbc-f16da7b16c5a`.
+pub const NEARBY_SHARING_RFCOMM_UUID_U128: u128 = 0xa82e_fa21_ae5c_3dde_9bbc_f16d_a7b1_6c5a;
 
 pub struct IncomingBluetoothConnection {
     pub stream: DuplexStream,
@@ -25,7 +25,7 @@ mod platform {
     use windows::{
         core::GUID,
         Devices::Bluetooth::{
-            BluetoothDevice,
+            BluetoothCacheMode, BluetoothDevice,
             Rfcomm::{RfcommServiceId, RfcommServiceProvider},
         },
         Foundation::{EventRegistrationToken, TypedEventHandler},
@@ -190,11 +190,27 @@ mod platform {
                     .get()
                     .map_err(|e| format!("BindServiceNameAsync::get: {e}"))?;
 
+                // Populate SDP Service Name attribute (0x0100) matching google/nearby's
+                // InitializeServiceSdpAttributes so Android's SDP validation accepts this server.
+                const SDP_SERVICE_NAME_ATTR_ID: u32 = 0x0100;
+                const SDP_SERVICE_NAME_ATTR_TYPE: u8 = (4 << 3) | 5;
+                const SERVICE_NAME: &[u8] = b"NearbySharing";
+                if let Ok(writer) = DataWriter::new() {
+                    let _ = writer.WriteByte(SDP_SERVICE_NAME_ATTR_TYPE);
+                    let _ = writer.WriteByte(SERVICE_NAME.len() as u8);
+                    let _ = writer.WriteBytes(SERVICE_NAME);
+                    if let Ok(buf) = writer.DetachBuffer() {
+                        if let Ok(attrs) = provider.SdpRawAttributes() {
+                            let _ = attrs.Insert(SDP_SERVICE_NAME_ATTR_ID, &buf);
+                        }
+                    }
+                }
+
                 provider
                     .StartAdvertising(&listener)
                     .map_err(|e| format!("RfcommServiceProvider::StartAdvertising: {e}"))?;
 
-                info!("Bluetooth Classic RFCOMM server listening (NEARBY_SHARING)");
+                info!("Bluetooth Classic RFCOMM server listening (NearbySharing)");
                 Ok((
                     Self {
                         provider,
@@ -232,17 +248,25 @@ mod platform {
                 .map_err(|e| format!("FromBluetoothAddressAsync::get: {e}"))?;
 
             let service_id = nearby_rfcomm_service_id()?;
-            let services_res = device
-                .GetRfcommServicesForIdAsync(&service_id)
-                .map_err(|e| format!("GetRfcommServicesForIdAsync: {e}"))?
-                .get()
-                .map_err(|e| format!("GetRfcommServicesForIdAsync::get: {e}"))?;
+            // Query uncached SDP first (matches google/nearby Windows client) so freshly
+            // opened Android Quick Share receivers are found even when unpaired.
+            let services_res = match device
+                .GetRfcommServicesForIdWithCacheModeAsync(&service_id, BluetoothCacheMode::Uncached)
+                .and_then(|op| op.get())
+            {
+                Ok(res) => res,
+                Err(_) => device
+                    .GetRfcommServicesForIdAsync(&service_id)
+                    .map_err(|e| format!("GetRfcommServicesForIdAsync: {e}"))?
+                    .get()
+                    .map_err(|e| format!("GetRfcommServicesForIdAsync::get: {e}"))?,
+            };
 
             let services = services_res
                 .Services()
                 .map_err(|e| format!("RfcommServices::Services: {e}"))?;
             if services.Size().unwrap_or(0) == 0 {
-                return Err("Peer does not advertise Quick Share RFCOMM service".into());
+                return Err("RFCOMM_UNAVAILABLE".into());
             }
             let svc = services
                 .GetAt(0)
@@ -289,7 +313,7 @@ mod platform {
     const BTPROTO_RFCOMM: libc::c_int = 3;
     const BRIDGE_BUF_SIZE: usize = 64 * 1024;
     const DUPLEX_CAPACITY: usize = 256 * 1024;
-    const NEARBY_UUID_STR: &str = "cec61566-dc19-30a3-b66c-1de5cdc9a323";
+    const NEARBY_UUID_STR: &str = "a82efa21-ae5c-3dde-9bbc-f16da7b16c5a";
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -501,9 +525,8 @@ mod platform {
     pub async fn connect_rfcomm(mac: [u8; 6]) -> Result<DuplexStream, String> {
         let rt = Handle::current();
         tokio::task::spawn_blocking(move || {
-            let channel = resolve_peer_rfcomm_channel(mac).ok_or_else(|| {
-                "Peer does not advertise Quick Share RFCOMM service (sdptool search)".to_string()
-            })?;
+            let channel = resolve_peer_rfcomm_channel(mac)
+                .ok_or_else(|| "RFCOMM_UNAVAILABLE".to_string())?;
             let fd = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_STREAM, BTPROTO_RFCOMM) };
             if fd < 0 {
                 return Err(format!(
@@ -618,7 +641,7 @@ mod platform {
             };
             if raw.is_null() {
                 unsafe { drop(Box::from_raw(ctx_ptr)) };
-                return Err("macOS IOBluetooth RFCOMM connect failed".into());
+                return Err("RFCOMM_UNAVAILABLE".into());
             }
 
             let handle = RawHandle(raw);
@@ -699,7 +722,7 @@ mod tests {
     #[test]
     fn nearby_sharing_rfcomm_uuid_matches_uuidv3() {
         let u = uuid::Uuid::from_u128(NEARBY_SHARING_RFCOMM_UUID_U128);
-        assert_eq!(u.to_string(), "cec61566-dc19-30a3-b66c-1de5cdc9a323");
+        assert_eq!(u.to_string(), "a82efa21-ae5c-3dde-9bbc-f16da7b16c5a");
     }
 
     #[test]
